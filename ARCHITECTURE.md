@@ -63,8 +63,8 @@ Acquire single-instance mutex `Local\switchboard-singleton-v1` (`WAIT_ABANDONED`
 - `WM_QUERYENDSESSION`: invalidate pending disables and return immediately; if the worker is alive, queue a best-effort ENABLE without falling back inline.
 - `WM_ENDSESSION` / shutdown cleanup / `PBT_APMSUSPEND` (shutdown/logoff/sleep): invalidate pending disables, **unconditional ENABLE** + `verify_state` (logged on fail; shutdown cleanup is the durable final recovery path).
 - `WTS_SESSION_LOCK`, lid closed, or display off: set `disable_inhibited` (`session_locked` or `resume_pending`), invalidate pending disables, then **unconditional ENABLE**. `apply_policy()` refuses DISABLE while this inhibit is active.
-- `PBT_APMRESUMEAUTOMATIC` (lid-open/wake): ENABLE only + keep `resume_pending=true`. Do NOT call `apply_policy()` yet (would re-disable at lock screen).
-- `WTS_SESSION_UNLOCK`: clear `session_locked` and `resume_pending`, then call `apply_policy()` (earliest safe moment to re-disable).
+- `PBT_APMRESUMEAUTOMATIC` (automatic/background wake): ENABLE only + keep `resume_pending=true` and `display_on=false`. Do NOT call `apply_policy()` yet, because this event does not prove a user is present.
+- `PBT_APMRESUMESUSPEND` (user-present wake) or `WTS_SESSION_UNLOCK`: mark display/user presence, then use the same `resume_pending` gate. The gate clears only after no lock/shutdown inhibit is active, `WTSConnectState == WTSActive`, and the input desktop name is `Default`.
 
 ### 4. Tray toggle Active
 
@@ -76,7 +76,7 @@ Set `desired_active=false` → publish shutdown-prepared state, cancel queued di
 
 ### 5. 20 s sanity timer
 
-If no disable inhibit is active AND session active → `apply_policy()`. `resume_pending` clears on explicit unlock, or on a tray interaction only when no lock event has been observed. There is no timeout-based auto-clear, because a missed or delayed lock event must fail open rather than re-disable the internal keyboard at the login screen. Probe worker liveness: if `worker_handle.is_finished() == true` → set `worker_dead=true`, route future ENABLEs inline. Cost: one `ConnectionStatus` read + `WTSQuerySessionInformation` every 20 s when active; zero when disabled.
+If no disable inhibit is active AND session active → `apply_policy()`. `resume_pending` clears only after explicit unlock, display-on, or user-present resume has occurred, and the current input desktop is confirmed to be the normal `Default` desktop. There is no timeout-based auto-clear, because a missed or delayed lock event must fail open rather than re-disable the internal keyboard at the login screen. Probe worker liveness: if `worker_handle.is_finished() == true` → set `worker_dead=true`, route future ENABLEs inline. Cost: one `ConnectionStatus` read + `WTSQuerySessionInformation` every 20 s when active; when `resume_pending` is set after a positive display/user-present signal, also one `OpenInputDesktop`/`GetUserObjectInformationW(UOI_NAME)` check.
 
 ---
 
@@ -292,9 +292,9 @@ All three paths share the same ENABLE + verify contract. No cached state can poi
 ## Resume gating (suspend/wake/unlock flow)
 
 1. Lock, suspend, lid closed, or display off: set disable inhibition, invalidate stale disables, then unconditional ENABLE.
-2. Wake: `PBT_APMRESUMEAUTOMATIC` → ENABLE only + keep `resume_pending=true`.
-3. Unlock: `WTS_SESSION_UNLOCK` → clear disable inhibition + call `apply_policy()` (re-disable if desired).
-4. If no lock event is observed, a tray interaction can clear `resume_pending` and resume policy. Once `WTS_SESSION_LOCK` fires, only `WTS_SESSION_UNLOCK` clears the inhibit.
+2. Automatic/background wake: `PBT_APMRESUMEAUTOMATIC` → ENABLE only + keep `resume_pending=true` and `display_on=false`.
+3. Display-on, user-present wake (`PBT_APMRESUMESUSPEND`), or unlock: attempt the guarded `resume_pending` clear.
+4. `resume_pending` can clear only after a positive display-on/user-present signal, an active session, and input desktop `Default`; this covers display-off/no-lock wakes without relying on a timer while preserving lock-screen safety.
 
 **Why gating?** Lock screen has no input method (except Nuphy, which is cut off before user signs in). Gating prevents re-disable at lock screen.
 

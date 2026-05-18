@@ -104,7 +104,7 @@ On first network download, Windows may show: `"Windows protected your PC. Unknow
 
 - Nuphy connects → tray icon changes → internal keyboard disabled (verified within 2s).
 - Nuphy disconnects or battery dies → internal keyboard re-enabled within seconds (or 10–30s if BLE is slow to notice).
-- Lock, suspend, lid close, or display off → internal keyboard re-enabled and auto-disable paused until unlock. If Windows never reports a lock, a tray interaction can resume auto-disable.
+- Lock, suspend, lid close, or display off → internal keyboard re-enabled and auto-disable paused until unlock. If Windows never reports a lock, auto-disable resumes after Windows reports display-on or user-present resume and SwitchBoard confirms the normal desktop is active.
 - Right-click tray icon → uncheck **"Active"** → internal keyboard works regardless of Nuphy.
 - Right-click tray icon → check **"Active"** → resume auto-disable.
 - **Tray icon auto-themes:** Tray icon swaps between dark and light variants to match your Windows theme. Dark on default dark theme (Win 11), light when you switch to light theme — no user action needed.
@@ -259,7 +259,7 @@ Checked (✓) = app monitors BLE and disables keyboard on connect. Unchecked = i
 
 - **Cold-start unconditional ENABLE.** Every time the app launches, it unconditionally re-enables the keyboard *before* checking Nuphy state. Crash recovery is automatic on next launch.
 - **Quit always restores.** Right-click tray → Quit always re-enables the keyboard before exiting, even if the app's background thread is stuck.
-- **Lock-screen guard.** Lock, suspend, lid-close, display-off, logoff, and shutdown invalidate pending disable work and re-enable the internal keyboard. Auto-disable resumes after unlock, or after a tray interaction only when Windows never reported a lock event.
+- **Lock-screen guard.** Lock, suspend, lid-close, display-off, logoff, and shutdown invalidate pending disable work and re-enable the internal keyboard. Auto-disable resumes after unlock, or after Windows reports the display is on and SwitchBoard confirms the normal `Default` input desktop is active when Windows never reported a lock event.
 - **Modifier cleanup.** SwitchBoard sends synthetic key-up events for Shift, Ctrl, Alt, and Win around keyboard state changes so a modifier held during enable/disable is less likely to stick.
 - **Best-effort within Windows session.** Recovery for pre-OS scenarios (BitLocker, UEFI) requires USB keyboard.
 

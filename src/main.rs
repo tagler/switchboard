@@ -49,6 +49,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
+    DESKTOP_READOBJECTS, UOI_NAME,
+};
 
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -132,6 +136,7 @@ struct AppState {
     current_generation: u64, // monotonic, bumped on state-changing events
     op_id: u64,              // monotonic, each worker Cmd
     resume_pending: bool,
+    display_on: bool,
     session_locked: bool,
     shutdown_pending: bool,
     nuphy_was_connected: bool,
@@ -675,6 +680,7 @@ fn main() {
         current_generation: 0,
         op_id: 0,
         resume_pending: false,
+        display_on: true,
         session_locked: false,
         shutdown_pending: false,
         nuphy_was_connected: initial_nuphy_connected,
@@ -1398,10 +1404,7 @@ fn run_message_loop(state: &mut AppState) {
 
 /// Handle tray menu event (Active toggle or Quit).
 fn handle_tray_event(state: &mut AppState, menu_id: u16) {
-    if state.resume_pending && !state.session_locked && !state.shutdown_pending {
-        info!("Tray interaction during resume_pending with no lock event; resuming policy");
-        state.resume_pending = false;
-    }
+    maybe_clear_resume_pending_without_lock(state, "Tray interaction");
 
     match menu_id {
         ID_ACTIVE => {
@@ -1636,6 +1639,82 @@ fn policy_requires_enabled(state: &AppState) -> bool {
     state.disable_inhibited() || !state.desired_active || !state.nuphy_connected()
 }
 
+fn session_is_active() -> bool {
+    unsafe {
+        let mut info: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut bytes: u32 = 0;
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSConnectState,
+            &mut info as *mut _ as *mut _,
+            &mut bytes,
+        )
+        .is_ok()
+        {
+            let state_val = *(info as *const u32);
+            WTSFreeMemory(info);
+            state_val == 0 // WTSActive
+        } else {
+            false
+        }
+    }
+}
+
+fn input_desktop_is_default() -> bool {
+    unsafe {
+        let desktop = match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), FALSE, DESKTOP_READOBJECTS) {
+            Ok(desktop) => desktop,
+            Err(e) => {
+                warn!("resume gate: OpenInputDesktop failed: {e}");
+                return false;
+            }
+        };
+
+        let mut name = [0u16; 256];
+        let mut needed = 0u32;
+        let ok = GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr() as *mut _),
+            (name.len() * std::mem::size_of::<u16>()) as u32,
+            Some(&mut needed),
+        )
+        .is_ok();
+
+        let _ = CloseDesktop(desktop);
+
+        if !ok {
+            warn!("resume gate: GetUserObjectInformationW(UOI_NAME) failed");
+            return false;
+        }
+
+        let len = name.iter().position(|ch| *ch == 0).unwrap_or(name.len());
+        let desktop_name = String::from_utf16_lossy(&name[..len]);
+        desktop_name.eq_ignore_ascii_case("Default")
+    }
+}
+
+fn maybe_clear_resume_pending_without_lock(state: &mut AppState, reason: &str) -> bool {
+    if !state.resume_pending || state.session_locked || state.shutdown_pending {
+        return false;
+    }
+
+    if !state.display_on {
+        return false;
+    }
+
+    if session_is_active() && input_desktop_is_default() {
+        info!(
+            "{reason}: active Default input desktop with no lock event - clearing resume_pending"
+        );
+        state.resume_pending = false;
+        return true;
+    }
+
+    false
+}
+
 fn inhibit_disables_and_inline_enable(state: &mut AppState, reason: &str) {
     bump_generation(state, reason);
     cancel_pending_disables(state, reason);
@@ -1652,14 +1731,26 @@ fn handle_power_event(state: &mut AppState, event: u32, lparam: LPARAM) {
             // Suspend → inline ENABLE + verify (cannot use worker — suspend is racing us)
             info!("PBT_APMSUSPEND: inline ENABLE + resume_pending");
             state.resume_pending = true;
+            state.display_on = false;
             inhibit_disables_and_inline_enable(state, "PBT_APMSUSPEND");
         }
         PBT_APMRESUMEAUTOMATIC => {
-            // Resume → ENABLE via worker + set resume_pending (Invariant I5)
+            // Automatic resume does not mean the user or display is present.
             info!("PBT_APMRESUMEAUTOMATIC: ENABLE via worker + resume_pending");
             state.resume_pending = true;
+            state.display_on = false;
             enable_via_worker_with_modifier_cleanup(state, true);
             // Do NOT call apply_policy() — would re-disable at lock screen
+        }
+        PBT_APMRESUMESUSPEND => {
+            // User-present resume; still require the normal input desktop.
+            info!("PBT_APMRESUMESUSPEND: ENABLE via worker + gated policy resume");
+            state.resume_pending = true;
+            state.display_on = true;
+            enable_via_worker_with_modifier_cleanup(state, true);
+            if maybe_clear_resume_pending_without_lock(state, "PBT_APMRESUMESUSPEND") {
+                apply_policy(state);
+            }
         }
         PBT_POWERSETTINGCHANGE => {
             // Power setting change (lid close, display off on Modern Standby devices)
@@ -1683,6 +1774,7 @@ fn handle_power_event(state: &mut AppState, event: u32, lparam: LPARAM) {
                             // Lid closed
                             info!("PBT_POWERSETTINGCHANGE: lid closed → inline ENABLE + resume_pending");
                             state.resume_pending = true;
+                            state.display_on = false;
                             inhibit_disables_and_inline_enable(state, "lid closed");
                         }
                     }
@@ -1697,7 +1789,14 @@ fn handle_power_event(state: &mut AppState, event: u32, lparam: LPARAM) {
                             // Display off
                             info!("PBT_POWERSETTINGCHANGE: display off → inline ENABLE + resume_pending");
                             state.resume_pending = true;
+                            state.display_on = false;
                             inhibit_disables_and_inline_enable(state, "display off");
+                        } else if display_state == 1 {
+                            info!("PBT_POWERSETTINGCHANGE: display on");
+                            state.display_on = true;
+                            if maybe_clear_resume_pending_without_lock(state, "display on") {
+                                apply_policy(state);
+                            }
                         }
                     }
                 }
@@ -1720,11 +1819,11 @@ fn handle_session_event(state: &mut AppState, event: u32) {
             inhibit_disables_and_inline_enable(state, "WTS_SESSION_LOCK");
         }
         WTS_SESSION_UNLOCK => {
-            // Unlock → if resume_pending, clear it and call apply_policy
+            // Unlock is a positive wake signal, but policy only resumes after
+            // the normal input desktop is available.
             state.session_locked = false;
-            if state.resume_pending {
-                info!("WTS_SESSION_UNLOCK: clearing resume_pending, calling apply_policy()");
-                state.resume_pending = false;
+            state.display_on = true;
+            if maybe_clear_resume_pending_without_lock(state, "WTS_SESSION_UNLOCK") {
                 apply_policy(state);
             }
         }
@@ -1785,32 +1884,11 @@ fn handle_sanity_timer(state: &mut AppState) {
         }
     }
 
-    // Re-evaluate policy only when no lock/resume inhibit is active.
-    if !state.disable_inhibited() {
-        // Check if session is WTSActive
-        let session_active = unsafe {
-            let mut info: *mut std::ffi::c_void = std::ptr::null_mut();
-            let mut bytes: u32 = 0;
-            if WTSQuerySessionInformationW(
-                WTS_CURRENT_SERVER_HANDLE,
-                WTS_CURRENT_SESSION,
-                WTSConnectState,
-                &mut info as *mut _ as *mut _,
-                &mut bytes,
-            )
-            .is_ok()
-            {
-                let state_val = *(info as *const u32);
-                WTSFreeMemory(info);
-                state_val == 0 // WTSActive
-            } else {
-                false
-            }
-        };
+    maybe_clear_resume_pending_without_lock(state, "Sanity timer");
 
-        if session_active {
-            apply_policy(state);
-        }
+    // Re-evaluate policy only when no lock/resume inhibit is active.
+    if !state.disable_inhibited() && session_is_active() {
+        apply_policy(state);
     }
 }
 
@@ -1866,7 +1944,8 @@ fn handle_quit(state: &mut AppState) {
 /// All paths fail-safe to ENABLE. No state machine, no cache.
 /// Invariants: I3 (fail-closed), I4 (no cache), I6 (worker-dead lockdown), I9 (op_id correlation).
 fn apply_policy(state: &mut AppState) {
-    if state.disable_inhibited() {
+    if state.disable_inhibited() && !maybe_clear_resume_pending_without_lock(state, "apply_policy")
+    {
         info!("apply_policy: disable inhibited during lock/resume — forcing ENABLE");
         enable_via_worker(state);
         update_tooltip(state);
