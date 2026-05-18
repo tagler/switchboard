@@ -38,9 +38,9 @@ Device is a valid disable target if and only if:
 
 ## Fail-safe primitives
 
-- **Tray stays responsive during SetupAPI calls.** Once the worker thread exists, all blocking SetupAPI operations run on it. The message loop only makes decisions and queues commands. The two documented exceptions where the loop thread itself touches SetupAPI are (1) cold-start ENABLE (before the worker exists) and (2) Quit / `--recover` (where the worker is gone or deliberately bypassed).
-- **Stale-result immunity.** Every worker command carries `op_id`; loop increments `current_generation` on state-changing events (tray toggle, resume, quit). Results with `op_id < current_generation` are ignored.
-- **Quit must recover even if worker hung.** Quit sends `Cmd::Shutdown`, joins with 500 ms timeout, then performs inline ENABLE + verify on message-loop thread (explicit exception to "no SetupAPI on loop").
+- **Tray stays responsive during SetupAPI calls.** Once the worker thread exists, blocking SetupAPI operations normally run on it. The message loop only makes decisions and queues commands. The documented inline exceptions are cold-start ENABLE before the worker exists, `--recover`, fail-open lock/suspend/lid/display-off ENABLE, worker-dead ENABLE fallback, and Quit / end-session / shutdown cleanup. `WM_QUERYENDSESSION` is not an inline exception; it only invalidates disables and queues a best-effort worker ENABLE when the worker is alive.
+- **Stale-result immunity.** Every worker command carries `op_id`; loop increments `current_generation` on state-changing and fail-open events (tray toggle, lock, suspend, resume, quit). Fail-open transitions publish a separate disable-cancel generation, so the worker drops canceled disables before touching the registry and re-enables if a disable is canceled while already in flight. Results with `op_id < current_generation` are ignored; if a stale result reports `Disabled` while current policy requires ENABLE, the loop forces ENABLE again.
+- **Quit must recover even if worker hung.** Quit sends `Cmd::Shutdown`, joins with 500 ms timeout, then performs inline ENABLE + verify on message-loop thread (explicit exception to "no SetupAPI on loop"). `running.lock` is deleted only by AppState-prepared shutdown paths that have canceled queued disables; direct cleanup hooks preserve it. If a worker DISABLE is queued or still in progress when shutdown cleanup verifies Enabled, `running.lock` is preserved so the next launch performs cold-start recovery.
 - **Worker-death detection.** `SendError` on command queue or sanity-timer probe (`worker_handle.is_finished() == true`) sets `worker_dead=true`, flips `desired_active=false`, routes ENABLE inline. Future ENABLEs also inline; DISABLE permanently refused.
 - **`--recover` escape hatch.** Separate argv path skips mutex, calls SetupAPI ENABLE inline (no worker, no message loop), verifies, exits 0 (success) or 1 (verify mismatch). Works even when hung primary instance owns mutex.
 
@@ -60,9 +60,11 @@ Acquire single-instance mutex `Local\switchboard-singleton-v1` (`WAIT_ABANDONED`
 
 ### 3. Power/session transitions
 
-- `WM_QUERYENDSESSION` / `WM_ENDSESSION` / `PBT_APMSUSPEND` (shutdown/logoff/sleep): **unconditional ENABLE** + `verify_state` (logged on fail; cannot block shutdown).
-- `PBT_APMRESUMEAUTOMATIC` (lid-open/wake): **ENABLE only** + set `resume_pending=true` + `resume_timestamp`. Do NOT call `apply_policy()` yet (would re-disable at lock screen).
-- `WTS_SESSION_UNLOCK`: if `resume_pending`, clear it and call `apply_policy()` (earliest safe moment to re-disable).
+- `WM_QUERYENDSESSION`: invalidate pending disables and return immediately; if the worker is alive, queue a best-effort ENABLE without falling back inline.
+- `WM_ENDSESSION` / shutdown cleanup / `PBT_APMSUSPEND` (shutdown/logoff/sleep): invalidate pending disables, **unconditional ENABLE** + `verify_state` (logged on fail; shutdown cleanup is the durable final recovery path).
+- `WTS_SESSION_LOCK`, lid closed, or display off: set `disable_inhibited` (`session_locked` or `resume_pending`), invalidate pending disables, then **unconditional ENABLE**. `apply_policy()` refuses DISABLE while this inhibit is active.
+- `PBT_APMRESUMEAUTOMATIC` (lid-open/wake): ENABLE only + keep `resume_pending=true`. Do NOT call `apply_policy()` yet (would re-disable at lock screen).
+- `WTS_SESSION_UNLOCK`: clear `session_locked` and `resume_pending`, then call `apply_policy()` (earliest safe moment to re-disable).
 
 ### 4. Tray toggle Active
 
@@ -70,11 +72,11 @@ User right-clicks → toggles checkbox. Update `desired_active` → increment `c
 
 ### 4b. Tray Quit
 
-Set `desired_active=false` → send `Cmd::Shutdown`, join 500 ms. If worker exits cleanly → inline ENABLE + `verify_state`. If timeout → log + inline ENABLE + `verify_state` anyway (stuck worker safer to abandon than leave keyboard disabled). Retry ENABLE once on verify fail. Exit 0 regardless (never hang; cold-start ENABLE on next launch is final recovery).
+Set `desired_active=false` → publish shutdown-prepared state, cancel queued disables, send `Cmd::Shutdown`, join 500 ms. If worker exits cleanly → inline ENABLE + `verify_state`. If timeout → log + inline ENABLE + `verify_state` anyway (stuck worker safer to abandon than leave keyboard disabled). Retry ENABLE once on verify fail. `running.lock` is deleted only after verify Enabled, only from an AppState-prepared shutdown path, and only if no worker DISABLE is queued or still in progress; otherwise it is preserved for next-launch recovery. Exit 0 regardless (never hang; cold-start ENABLE on next launch is final recovery).
 
 ### 5. 20 s sanity timer
 
-If `!resume_pending` AND session active → `apply_policy()`. Check `resume_timeout`: if 2 min since wake without unlock, clear `resume_pending`. Probe worker liveness: if `worker_handle.is_finished() == true` → set `worker_dead=true`, route future ENABLEs inline. Cost: one `ConnectionStatus` read + `WTSQuerySessionInformation` every 20 s when active; zero when disabled.
+If no disable inhibit is active AND session active → `apply_policy()`. `resume_pending` clears on explicit unlock, or on a tray interaction only when no lock event has been observed. There is no timeout-based auto-clear, because a missed or delayed lock event must fail open rather than re-disable the internal keyboard at the login screen. Probe worker liveness: if `worker_handle.is_finished() == true` → set `worker_dead=true`, route future ENABLEs inline. Cost: one `ConnectionStatus` read + `WTSQuerySessionInformation` every 20 s when active; zero when disabled.
 
 ---
 
@@ -82,7 +84,7 @@ If `!resume_pending` AND session active → `apply_policy()`. Check `resume_time
 
 `SetupDiCallClassInstaller` can block hundreds of ms to seconds (driver unload, PnP rebalance). Running on message loop freezes tray during exactly the window the user is most likely to need recovery.
 
-- **Message-loop thread:** owns tray, hidden top-level message-only window, BLE-callback receipt, sanity timer, `apply_policy()`, state mutations (`desired_active`, `current_generation`, `op_id`). Calls SetupAPI only in the documented exception cases (cold-start ENABLE before worker exists; Quit / `--recover` inline ENABLE).
+- **Message-loop thread:** owns tray, hidden top-level message-only window, BLE-callback receipt, sanity timer, `apply_policy()`, state mutations (`desired_active`, `current_generation`, `op_id`). Calls SetupAPI only in the documented exception cases (cold-start ENABLE before worker exists, `--recover`, fail-open lock/suspend/lid/display-off ENABLE, worker-dead ENABLE fallback, and Quit / end-session / shutdown cleanup).
 - **SetupAPI worker thread:** services `mpsc::Receiver<Cmd>` (`Cmd = Enable | Disable | Shutdown`). Posts results via `PostMessage(WM_APP+3)`. Loop ignores stale results. Single worker serializes SetupAPI calls.
 
 **Disable + verify contract:** `Cmd::Disable` performs disable + post-condition verify on the worker thread atomically and posts a single `WM_APP+3` message carrying `{op_id, disable_ok: bool, verify_state}`.
@@ -93,6 +95,10 @@ If `!resume_pending` AND session active → `apply_policy()`. Check `resume_time
 
 ```
 fn apply_policy():
+    if disable_inhibited:
+        enable_via_worker()
+        return
+
     if not desired_active:
         enable_via_worker()
         return
@@ -111,18 +117,34 @@ fn apply_policy():
     current_generation += 1
     
     // Result handler (WM_APP+3):
-    // if result.op_id < current_generation: ignore (stale)
+    // if result.op_id < current_generation:
+    //   if result verified Disabled and disable_ok == false:
+    //     enable_via_worker()
+    //     set desired_active=false
+    //     notify_user("Keyboard disable failed")
+    //   else if result verified Disabled and policy now requires ENABLE: enable_via_worker()
+    //   ignore as stale
     // else:
     //   match result.verify_state:
-    //     Disabled => update_tooltip()
-    //     Enabled  => enable_via_worker()
-    //                 set desired_active=false
-    //                 notify_user("Keyboard disable failed")  // log-only in v0.1
-    //                 log("verify mismatch")
+    //     Disabled => if disable_ok == false:
+    //                   enable_via_worker()
+    //                   set desired_active=false
+    //                   notify_user("Keyboard disable failed")
+    //                 else if disable_inhibited or current policy wants enabled:
+    //                   enable_via_worker()
+    //                 else update_tooltip()
+    //     Enabled  => if disable_ok == false:
+    //                   enable_via_worker()
+    //                   keep desired_active=true
+    //                 else:
+    //                   enable_via_worker()
+    //                   set desired_active=false
+    //                   notify_user("Keyboard disable failed")  // log-only in v0.1
+    //                   log("verify mismatch")
     //     Error    => enable_via_worker(); log(e)
 ```
 
-**All paths fail-safe to ENABLE.** On verify mismatch, ENABLE and flip `desired_active=false` and log loudly (see [`notify_user`] — no balloon in v0.1, log only) — no silent poison flag. User can toggle Active back on when ready.
+**All paths fail-safe to ENABLE.** On verify mismatch, or if DISABLE returns an error even though verify reports `Disabled`, ENABLE and flip `desired_active=false` and log loudly (see [`notify_user`] — no balloon in v0.1, log only) — no silent poison flag. User can toggle Active back on when ready.
 
 ---
 
@@ -205,11 +227,11 @@ The implementation guarantees 12 safety invariants. Key ones:
 2. **All recovery ENABLEs verify** — Every path back to ENABLE reads post-condition state to confirm.
 3. **Predicate fail-closed** — Zero or multiple matches → ENABLE, never DISABLE.
 4. **No cache** — Fresh reads on every policy decision (Nuphy state, predicate).
-5. **Resume gating** — `resume_pending` flag prevents re-disable at lock screen until session unlock.
+5. **Disable inhibition** — `session_locked` / `resume_pending` prevent re-disable at the lock screen until session unlock.
 6. **Worker-dead lockdown** — Once worker exits unexpectedly, all future ENABLEs route inline; DISABLE permanently refused.
 7. **Quit-must-recover** — Quit always performs inline ENABLE + verify, even if worker hung.
 8. **`--recover` inline path** — Skips mutex and worker; safe escape hatch when primary stuck.
-9. **Stale-result immunity** — Results with `op_id < current_generation` ignored.
+9. **Stale-result immunity** — Results with `op_id < current_generation` are reconciled fail-open only when policy requires ENABLE; canceled worker disables are dropped or followed by ENABLE.
 10. **Suspend-must-ENABLE** — Power transitions (suspend, logoff, shutdown) unconditionally ENABLE.
 11. **Tooltip truth** — Tray tooltip always reflects actual keyboard state (Enabled vs. Disabled).
 12. **Manifest `requireAdministrator`** — UAC prompt at every launch; SetupAPI device-state changes require admin. Self-elevation via `ShellExecuteExW "runas"` is also used for the boot-task install/uninstall subcommands when launched from a non-elevated parent.
@@ -269,10 +291,10 @@ All three paths share the same ENABLE + verify contract. No cached state can poi
 
 ## Resume gating (suspend/wake/unlock flow)
 
-1. Suspend: `PBT_APMSUSPEND` → unconditional ENABLE.
-2. Wake: `PBT_APMRESUMEAUTOMATIC` → ENABLE only + set `resume_pending=true` + timestamp.
-3. Unlock: `WTS_SESSION_UNLOCK` → if `resume_pending`, clear it + call `apply_policy()` (re-disable if desired).
-4. Timeout: If 2 min since wake without unlock, clear `resume_pending` (user left screen locked).
+1. Lock, suspend, lid closed, or display off: set disable inhibition, invalidate stale disables, then unconditional ENABLE.
+2. Wake: `PBT_APMRESUMEAUTOMATIC` → ENABLE only + keep `resume_pending=true`.
+3. Unlock: `WTS_SESSION_UNLOCK` → clear disable inhibition + call `apply_policy()` (re-disable if desired).
+4. If no lock event is observed, a tray interaction can clear `resume_pending` and resume policy. Once `WTS_SESSION_LOCK` fires, only `WTS_SESSION_UNLOCK` clears the inhibit.
 
 **Why gating?** Lock screen has no input method (except Nuphy, which is cut off before user signs in). Gating prevents re-disable at lock screen.
 

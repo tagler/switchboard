@@ -34,9 +34,9 @@ mod theme;
 use log::{error, info, warn};
 use std::env;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tray_icon::{
@@ -56,8 +56,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_SCANCODE, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, KillTimer,
@@ -81,9 +81,6 @@ const ID_QUIT: u16 = 1002;
 const ID_AUTOSTART: u16 = 1003;
 const ID_BOOT_TASK: u16 = 1004;
 
-// Resume timeout (2 minutes)
-const RESUME_TIMEOUT: Duration = Duration::from_secs(120);
-
 // Power setting GUIDs for RegisterPowerSettingNotification
 // GUID_LIDSWITCH_STATE_CHANGE: {BA3E0F4D-B817-4094-A2D1-D56379E6A0F3}
 const GUID_LIDSWITCH_STATE_CHANGE: GUID = GUID::from_u128(0xBA3E0F4D_B817_4094_A2D1_D56379E6A0F3);
@@ -98,13 +95,23 @@ const SWITCHBOARD_SYNTHETIC_SENTINEL: usize = 0x5357_5442;
 // Global shutdown cleanup flag (idempotency guard)
 static SHUTDOWN_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
 
+// Set only by AppState-owned shutdown paths after they cancel queued disables.
+// Direct cleanup hooks preserve running.lock because they cannot safely publish
+// worker cancellation on their own.
+static RUNNING_LOCK_CLEAR_PREPARED: AtomicBool = AtomicBool::new(false);
+
+// Number of DISABLE commands queued or executing on the worker. While nonzero,
+// shutdown cleanup must preserve running.lock because a worker could still write
+// CONFIGFLAG_DISABLED after cleanup has re-enabled the keyboard.
+static WORKER_DISABLES_PENDING: AtomicUsize = AtomicUsize::new(0);
+
 // Shared target for shutdown cleanup
 static SHUTDOWN_TARGET: Mutex<Option<device::Target>> = Mutex::new(None);
 
 /// Commands sent from main thread to worker thread.
 #[derive(Debug)]
 enum Cmd {
-    Enable { op_id: u64 },
+    Enable { op_id: u64, release_modifiers: bool },
     Disable { target: device::Target, op_id: u64 },
     Shutdown,
 }
@@ -125,8 +132,11 @@ struct AppState {
     current_generation: u64, // monotonic, bumped on state-changing events
     op_id: u64,              // monotonic, each worker Cmd
     resume_pending: bool,
-    resume_timestamp: Option<Instant>,
+    session_locked: bool,
+    shutdown_pending: bool,
+    nuphy_was_connected: bool,
     worker_dead: bool,
+    worker_cancel_generation: Arc<AtomicU64>,
     worker_tx: Sender<Cmd>,
     worker_handle: Option<JoinHandle<()>>, // Some until Quit, then None after join attempt
     ble: Option<ble::BleHandle>,
@@ -145,6 +155,10 @@ impl AppState {
     fn nuphy_connected(&self) -> bool {
         self.ble.as_ref().map(|b| b.is_connected()).unwrap_or(false)
     }
+
+    fn disable_inhibited(&self) -> bool {
+        self.resume_pending || self.session_locked || self.shutdown_pending
+    }
 }
 
 /// Shutdown cleanup: re-enable internal keyboard on exit (fail-open invariant).
@@ -153,7 +167,8 @@ impl AppState {
 /// Order matters: re-enable the device FIRST, delete `running.lock` LAST. If the
 /// process is killed mid-cleanup (e.g. Windows shutdown timeout), the surviving
 /// lock file correctly tells the next launch that the previous session crashed
-/// without completing recovery, so it starts in inactive (safe) mode.
+/// without completing recovery. The lock is also preserved when a worker DISABLE
+/// is queued or running and could write CONFIGFLAG_DISABLED after this cleanup.
 fn shutdown_cleanup() {
     // Check if already done
     if SHUTDOWN_CLEANUP_DONE.swap(true, Ordering::SeqCst) {
@@ -165,9 +180,8 @@ fn shutdown_cleanup() {
         Ok(guard) => guard.clone(),
         Err(_) => {
             warn!("shutdown: failed to lock SHUTDOWN_TARGET");
-            // No target → can't re-enable; still drop the lock so we don't trip
-            // crash detection on next launch when there was nothing to recover.
-            delete_running_lock();
+            // Target state is unknown, so keep the lock and let the next launch
+            // run cold-start recovery.
             return;
         }
     };
@@ -177,7 +191,7 @@ fn shutdown_cleanup() {
         None => {
             info!("shutdown: no target cached, skipping re-enable");
             // No worker ever resolved a target → nothing was disabled, safe to clear.
-            delete_running_lock();
+            delete_running_lock_if_no_worker_disable("no cached target");
             return;
         }
     };
@@ -189,13 +203,73 @@ fn shutdown_cleanup() {
 
     match device::enable(&target) {
         Ok(_) => {
-            info!("shutdown: re-enable ok");
-            // Only after a confirmed re-enable do we mark this exit as clean.
-            delete_running_lock();
+            release_stuck_modifiers();
+            match device::current_state(&target) {
+                Ok(device::KeyboardState::Enabled) => {
+                    info!("shutdown: re-enable verified");
+                    // Only after a confirmed re-enable do we mark this exit as clean.
+                    delete_running_lock_if_no_worker_disable("verified ENABLE");
+                }
+                Ok(device::KeyboardState::Disabled) => {
+                    warn!("shutdown: verify still Disabled after ENABLE — preserving running.lock");
+                }
+                Err(e) => {
+                    warn!("shutdown: verify after ENABLE failed: {e} — preserving running.lock");
+                }
+            }
         }
         Err(e) => {
             warn!("shutdown: re-enable failed: {} — leaving running.lock so next launch enters crash recovery", e);
         }
+    }
+}
+
+fn delete_running_lock_if_no_worker_disable(reason: &str) {
+    if !RUNNING_LOCK_CLEAR_PREPARED.load(Ordering::SeqCst) {
+        warn!(
+            "shutdown: preserving running.lock after {} because shutdown cleanup was not prepared through AppState",
+            reason
+        );
+        return;
+    }
+
+    let pending_disables = WORKER_DISABLES_PENDING.load(Ordering::SeqCst);
+    if pending_disables > 0 {
+        warn!(
+            "shutdown: preserving running.lock after {} because {} worker DISABLE command(s) are pending or in progress",
+            reason, pending_disables
+        );
+        return;
+    }
+
+    delete_running_lock();
+}
+
+fn decrement_worker_disables_pending() {
+    let mut current = WORKER_DISABLES_PENDING.load(Ordering::SeqCst);
+    loop {
+        if current == 0 {
+            error!("worker DISABLE pending counter underflow");
+            return;
+        }
+
+        match WORKER_DISABLES_PENDING.compare_exchange(
+            current,
+            current - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+struct WorkerDisablePendingGuard;
+
+impl Drop for WorkerDisablePendingGuard {
+    fn drop(&mut self) {
+        decrement_worker_disables_pending();
     }
 }
 
@@ -476,7 +550,9 @@ fn main() {
 
     // Step 5: Spawn SetupAPI worker thread
     let (worker_tx, worker_rx) = mpsc::channel::<Cmd>();
-    let worker_handle = thread::spawn(move || worker_thread_main(worker_rx));
+    let worker_cancel_generation = Arc::new(AtomicU64::new(0));
+    let worker_generation = Arc::clone(&worker_cancel_generation);
+    let worker_handle = thread::spawn(move || worker_thread_main(worker_rx, worker_generation));
 
     // Step 6: Create hidden HWND_MESSAGE window
     let hwnd = create_hidden_message_window();
@@ -589,14 +665,21 @@ fn main() {
     }
 
     // Build AppState
+    let initial_nuphy_connected = ble_handle
+        .as_ref()
+        .map(|handle| handle.is_connected())
+        .unwrap_or(false);
     let mut state = AppState {
         hwnd,
         desired_active: initial_desired_active,
         current_generation: 0,
         op_id: 0,
         resume_pending: false,
-        resume_timestamp: None,
+        session_locked: false,
+        shutdown_pending: false,
+        nuphy_was_connected: initial_nuphy_connected,
         worker_dead: false,
+        worker_cancel_generation,
         worker_tx,
         worker_handle: Some(worker_handle),
         ble: ble_handle,
@@ -925,6 +1008,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     state.initial_policy_pending = false;
                 }
 
+                let connected = state.nuphy_connected();
+                if state.nuphy_was_connected && !connected {
+                    info!("BLE event: Nuphy disconnected, releasing modifier state");
+                    release_stuck_modifiers();
+                }
+                state.nuphy_was_connected = connected;
+
                 apply_policy(state);
             }
             LRESULT(0)
@@ -982,6 +1072,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // device::enable() (50–200ms+) here can cause Windows to abort us
             // before WM_ENDSESSION ever arrives. Real cleanup happens below.
             info!("WM_QUERYENDSESSION: allowing shutdown");
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                state.shutdown_pending = true;
+                bump_generation(state, "WM_QUERYENDSESSION");
+                cancel_pending_disables(state, "WM_QUERYENDSESSION");
+                if !state.worker_dead {
+                    let op_id = state.current_generation;
+                    if let Err(e) = state.worker_tx.send(Cmd::Enable {
+                        op_id,
+                        release_modifiers: true,
+                    }) {
+                        warn!("WM_QUERYENDSESSION: failed to queue worker ENABLE: {}", e);
+                        state.worker_dead = true;
+                    }
+                }
+            }
             LRESULT(1) // TRUE — allow shutdown
         }
         WM_ENDSESSION => {
@@ -990,7 +1096,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // create_hidden_message_window for why HWND_MESSAGE was abandoned.
             if wparam.0 != 0 {
                 info!("WM_ENDSESSION: wparam=true, shutdown cleanup");
+                if !state_ptr.is_null() {
+                    let state = &mut *state_ptr;
+                    prepare_shutdown_cleanup(state, "WM_ENDSESSION");
+                }
                 shutdown_cleanup();
+            } else if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                if state.shutdown_pending {
+                    info!("WM_ENDSESSION: shutdown canceled, resuming policy");
+                    state.shutdown_pending = false;
+                    apply_policy(state);
+                }
             }
             LRESULT(0)
         }
@@ -1014,11 +1131,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CLOSE => {
             // User closed window → cleanup
             info!("WM_CLOSE: shutdown cleanup");
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                prepare_shutdown_cleanup(state, "WM_CLOSE");
+            }
             shutdown_cleanup();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
             info!("WM_DESTROY: shutdown cleanup");
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                prepare_shutdown_cleanup(state, "WM_DESTROY");
+            }
             shutdown_cleanup();
             PostQuitMessage(0);
             LRESULT(0)
@@ -1273,6 +1398,11 @@ fn run_message_loop(state: &mut AppState) {
 
 /// Handle tray menu event (Active toggle or Quit).
 fn handle_tray_event(state: &mut AppState, menu_id: u16) {
+    if state.resume_pending && !state.session_locked && !state.shutdown_pending {
+        info!("Tray interaction during resume_pending with no lock event; resuming policy");
+        state.resume_pending = false;
+    }
+
     match menu_id {
         ID_ACTIVE => {
             // Toggle desired_active
@@ -1287,7 +1417,7 @@ fn handle_tray_event(state: &mut AppState, menu_id: u16) {
             }
 
             state.desired_active = !state.desired_active;
-            state.current_generation += 1;
+            bump_generation(state, "Tray Active toggle");
             state.active_item.set_checked(state.desired_active);
             info!("Tray: Active toggled to {}", state.desired_active);
             update_tooltip(state);
@@ -1393,6 +1523,25 @@ fn handle_worker_result(state: &mut AppState, result: DisableResult) {
             "Worker result op_id={} < current_generation={} — stale, ignoring",
             result.op_id, state.current_generation
         );
+        if result.verify_state == Some(device::KeyboardState::Disabled) {
+            if !result.disable_ok {
+                error!(
+                    "Stale worker result: DISABLE returned error but verified Disabled - fail-open ENABLE: {:?}",
+                    result.err
+                );
+                state.desired_active = false;
+                state.active_item.set_checked(false);
+                enable_via_worker_with_modifier_cleanup(state, true);
+                notify_user("Keyboard disable failed - toggled Active off. Restart app to retry.");
+                update_tooltip(state);
+            } else if policy_requires_enabled(state) {
+                warn!("Stale worker result verified Disabled but policy requires Enabled — forcing ENABLE");
+                enable_via_worker(state);
+                update_tooltip(state);
+            } else {
+                info!("Stale worker result verified Disabled and policy still wants Disabled");
+            }
+        }
         return;
     }
 
@@ -1403,21 +1552,47 @@ fn handle_worker_result(state: &mut AppState, result: DisableResult) {
 
     match result.verify_state {
         Some(device::KeyboardState::Disabled) => {
-            // Success — keyboard is disabled
-            info!("Worker result: Disabled (success)");
-            update_tooltip(state);
+            if !result.disable_ok {
+                error!(
+                    "Worker result: DISABLE returned error but verified Disabled - fail-open ENABLE: {:?}",
+                    result.err
+                );
+                state.desired_active = false;
+                state.active_item.set_checked(false);
+                enable_via_worker_with_modifier_cleanup(state, true);
+                notify_user("Keyboard disable failed - toggled Active off. Restart app to retry.");
+                update_tooltip(state);
+            } else if policy_requires_enabled(state) {
+                warn!(
+                    "Worker result: Disabled but current policy requires Enabled — forcing ENABLE"
+                );
+                enable_via_worker(state);
+                update_tooltip(state);
+            } else {
+                // Success — keyboard is disabled
+                info!("Worker result: Disabled (success)");
+                update_tooltip(state);
+            }
         }
         Some(device::KeyboardState::Enabled) => {
-            // Verify mismatch — DISABLE failed or reverted
-            error!(
-                "Worker result: verify mismatch (Enabled after DISABLE attempt) — recovery ENABLE"
-            );
-            enable_via_worker(state);
-            state.desired_active = false;
-            state.current_generation += 1;
-            state.active_item.set_checked(false);
-            notify_user("Keyboard disable failed — toggled Active off. Restart app to retry.");
-            update_tooltip(state);
+            if result.disable_ok {
+                // Verify mismatch — DISABLE failed or reverted
+                error!(
+                    "Worker result: verify mismatch (Enabled after DISABLE attempt) — recovery ENABLE"
+                );
+                state.desired_active = false;
+                state.active_item.set_checked(false);
+                enable_via_worker(state);
+                notify_user("Keyboard disable failed — toggled Active off. Restart app to retry.");
+                update_tooltip(state);
+            } else {
+                warn!(
+                    "Worker result: DISABLE failed and keyboard is Enabled — keeping Active on for retry: {:?}",
+                    result.err
+                );
+                enable_via_worker(state);
+                update_tooltip(state);
+            }
         }
         None => {
             // Error during verify
@@ -1428,6 +1603,47 @@ fn handle_worker_result(state: &mut AppState, result: DisableResult) {
     }
 }
 
+fn bump_generation(state: &mut AppState, reason: &str) -> u64 {
+    state.op_id += 1;
+    state.current_generation = state.op_id;
+    info!(
+        "{}: generation advanced to {}",
+        reason, state.current_generation
+    );
+    state.current_generation
+}
+
+fn cancel_pending_disables(state: &AppState, reason: &str) {
+    state
+        .worker_cancel_generation
+        .store(state.current_generation, Ordering::SeqCst);
+    info!(
+        "{}: worker disable cancel generation set to {}",
+        reason, state.current_generation
+    );
+}
+
+fn prepare_shutdown_cleanup(state: &mut AppState, reason: &str) {
+    state.desired_active = false;
+    state.active_item.set_checked(false);
+    state.shutdown_pending = true;
+    bump_generation(state, reason);
+    cancel_pending_disables(state, reason);
+    RUNNING_LOCK_CLEAR_PREPARED.store(true, Ordering::SeqCst);
+}
+
+fn policy_requires_enabled(state: &AppState) -> bool {
+    state.disable_inhibited() || !state.desired_active || !state.nuphy_connected()
+}
+
+fn inhibit_disables_and_inline_enable(state: &mut AppState, reason: &str) {
+    bump_generation(state, reason);
+    cancel_pending_disables(state, reason);
+    inline_enable(state);
+    release_stuck_modifiers();
+    update_tooltip(state);
+}
+
 /// Handle power event (WM_POWERBROADCAST).
 /// and Invariant I10.
 fn handle_power_event(state: &mut AppState, event: u32, lparam: LPARAM) {
@@ -1436,15 +1652,13 @@ fn handle_power_event(state: &mut AppState, event: u32, lparam: LPARAM) {
             // Suspend → inline ENABLE + verify (cannot use worker — suspend is racing us)
             info!("PBT_APMSUSPEND: inline ENABLE + resume_pending");
             state.resume_pending = true;
-            state.resume_timestamp = Some(Instant::now());
-            inline_enable(state);
+            inhibit_disables_and_inline_enable(state, "PBT_APMSUSPEND");
         }
         PBT_APMRESUMEAUTOMATIC => {
             // Resume → ENABLE via worker + set resume_pending (Invariant I5)
             info!("PBT_APMRESUMEAUTOMATIC: ENABLE via worker + resume_pending");
             state.resume_pending = true;
-            state.resume_timestamp = Some(Instant::now());
-            enable_via_worker(state);
+            enable_via_worker_with_modifier_cleanup(state, true);
             // Do NOT call apply_policy() — would re-disable at lock screen
         }
         PBT_POWERSETTINGCHANGE => {
@@ -1469,8 +1683,7 @@ fn handle_power_event(state: &mut AppState, event: u32, lparam: LPARAM) {
                             // Lid closed
                             info!("PBT_POWERSETTINGCHANGE: lid closed → inline ENABLE + resume_pending");
                             state.resume_pending = true;
-                            state.resume_timestamp = Some(Instant::now());
-                            inline_enable(state);
+                            inhibit_disables_and_inline_enable(state, "lid closed");
                         }
                     }
                 }
@@ -1484,8 +1697,7 @@ fn handle_power_event(state: &mut AppState, event: u32, lparam: LPARAM) {
                             // Display off
                             info!("PBT_POWERSETTINGCHANGE: display off → inline ENABLE + resume_pending");
                             state.resume_pending = true;
-                            state.resume_timestamp = Some(Instant::now());
-                            inline_enable(state);
+                            inhibit_disables_and_inline_enable(state, "display off");
                         }
                     }
                 }
@@ -1503,16 +1715,16 @@ fn handle_session_event(state: &mut AppState, event: u32) {
             // Lock → inline ENABLE + set resume_pending
             // Master trigger for lock screen — reliable across all lock paths (Win+L, lid, auto-lock)
             info!("WTS_SESSION_LOCK: inline ENABLE + resume_pending");
+            state.session_locked = true;
             state.resume_pending = true;
-            state.resume_timestamp = Some(Instant::now());
-            inline_enable(state);
+            inhibit_disables_and_inline_enable(state, "WTS_SESSION_LOCK");
         }
         WTS_SESSION_UNLOCK => {
             // Unlock → if resume_pending, clear it and call apply_policy
+            state.session_locked = false;
             if state.resume_pending {
                 info!("WTS_SESSION_UNLOCK: clearing resume_pending, calling apply_policy()");
                 state.resume_pending = false;
-                state.resume_timestamp = None;
                 apply_policy(state);
             }
         }
@@ -1564,26 +1776,17 @@ fn handle_sanity_timer(state: &mut AppState) {
             );
             state.worker_dead = true;
             state.desired_active = false;
+            bump_generation(state, "worker death");
             state.active_item.set_checked(false);
             update_tooltip(state);
             // Defensive ENABLE inline
             inline_enable(state);
+            release_stuck_modifiers();
         }
     }
 
-    // Resume timeout check (2 min)
-    if state.resume_pending {
-        if let Some(ts) = state.resume_timestamp {
-            if ts.elapsed() > RESUME_TIMEOUT {
-                warn!("Sanity timer: resume_pending timeout (2 min) — clearing");
-                state.resume_pending = false;
-                state.resume_timestamp = None;
-            }
-        }
-    }
-
-    // Re-evaluate policy if session is active and not in resume limbo
-    if !state.resume_pending {
+    // Re-evaluate policy only when no lock/resume inhibit is active.
+    if !state.disable_inhibited() {
         // Check if session is WTSActive
         let session_active = unsafe {
             let mut info: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -1616,7 +1819,7 @@ fn handle_sanity_timer(state: &mut AppState) {
 /// inline ENABLE + verify (retry once on fail), exit 0 regardless.
 fn handle_quit(state: &mut AppState) {
     info!("Quit: setting desired_active=false");
-    state.desired_active = false;
+    prepare_shutdown_cleanup(state, "Quit");
 
     // Send Cmd::Shutdown
     info!("Quit: sending Cmd::Shutdown");
@@ -1663,19 +1866,32 @@ fn handle_quit(state: &mut AppState) {
 /// All paths fail-safe to ENABLE. No state machine, no cache.
 /// Invariants: I3 (fail-closed), I4 (no cache), I6 (worker-dead lockdown), I9 (op_id correlation).
 fn apply_policy(state: &mut AppState) {
-    // Step 1: if not desired_active
-    if !state.desired_active {
+    if state.disable_inhibited() {
+        info!("apply_policy: disable inhibited during lock/resume — forcing ENABLE");
         enable_via_worker(state);
         update_tooltip(state);
         return;
     }
 
-    // Step 2: if not nuphy_connected (fresh read, Invariant I4)
-    if !state.nuphy_connected() {
-        enable_via_worker(state);
+    // Step 1: if not desired_active
+    if !state.desired_active {
+        let release_modifiers = state.nuphy_was_connected;
+        state.nuphy_was_connected = false;
+        enable_via_worker_with_modifier_cleanup(state, release_modifiers);
         update_tooltip(state);
         return;
     }
+
+    // Step 2: if not nuphy_connected (fresh read, Invariant I4)
+    let nuphy_connected = state.nuphy_connected();
+    if !nuphy_connected {
+        let release_modifiers = state.nuphy_was_connected;
+        state.nuphy_was_connected = false;
+        enable_via_worker_with_modifier_cleanup(state, release_modifiers);
+        update_tooltip(state);
+        return;
+    }
+    state.nuphy_was_connected = true;
 
     // Step 3: resolve target fresh (Invariant I4, I3)
     let target = match device::resolve() {
@@ -1697,24 +1913,26 @@ fn apply_policy(state: &mut AppState) {
     }
 
     // Step 4: Send Cmd::Disable (atomic disable+verify )
-    state.op_id += 1;
-    let op_id = state.op_id;
-    state.current_generation += 1; // Any send-intent is a generation bump (Invariant I9)
+    let op_id = bump_generation(state, "apply_policy Disable");
 
     // Invariant I6: Worker-dead lockdown
     if state.worker_dead {
         warn!("apply_policy: worker_dead=true, refusing DISABLE, routing ENABLE inline");
         inline_enable(state);
+        release_stuck_modifiers();
         return;
     }
 
     info!("apply_policy: sending Cmd::Disable (op_id={})", op_id);
+    WORKER_DISABLES_PENDING.fetch_add(1, Ordering::SeqCst);
     if let Err(e) = state.worker_tx.send(Cmd::Disable { target, op_id }) {
+        decrement_worker_disables_pending();
         error!("apply_policy: worker send failed: {} — setting worker_dead=true, forcing ENABLE inline", e);
         state.worker_dead = true;
         state.desired_active = false;
         state.active_item.set_checked(false);
         inline_enable(state);
+        release_stuck_modifiers();
         notify_user("Worker crashed — Active toggled off.");
     }
 }
@@ -1722,21 +1940,35 @@ fn apply_policy(state: &mut AppState) {
 /// Send Cmd::Enable to worker (fire-and-forget, no verify on normal ENABLE path ).
 /// If worker_dead, route inline instead (Invariant I6).
 fn enable_via_worker(state: &mut AppState) {
+    enable_via_worker_with_modifier_cleanup(state, false);
+}
+
+fn enable_via_worker_with_modifier_cleanup(state: &mut AppState, release_modifiers: bool) {
+    let op_id = bump_generation(state, "enable_via_worker");
+    cancel_pending_disables(state, "enable_via_worker");
+
     if state.worker_dead {
         inline_enable(state);
+        if release_modifiers {
+            release_stuck_modifiers();
+        }
         return;
     }
 
-    state.op_id += 1;
-    let op_id = state.op_id;
     info!("enable_via_worker: sending Cmd::Enable (op_id={})", op_id);
-    if let Err(e) = state.worker_tx.send(Cmd::Enable { op_id }) {
+    if let Err(e) = state.worker_tx.send(Cmd::Enable {
+        op_id,
+        release_modifiers,
+    }) {
         error!(
             "enable_via_worker: worker send failed: {} — setting worker_dead=true, routing inline",
             e
         );
         state.worker_dead = true;
         inline_enable(state);
+        if release_modifiers {
+            release_stuck_modifiers();
+        }
     }
 }
 
@@ -1781,6 +2013,7 @@ fn inline_enable_with_retry(state: &AppState) {
     // Skip when not elevated — can't enable anyway
     if !state.is_elevated {
         info!("Shutdown: skipping ENABLE (not elevated)");
+        release_stuck_modifiers();
         return;
     }
 
@@ -1789,6 +2022,7 @@ fn inline_enable_with_retry(state: &AppState) {
         other => {
             error!("inline_enable_with_retry: resolve failed: {:?}", other);
             log_resolve_dump(&other);
+            release_stuck_modifiers();
             return;
         }
     };
@@ -1801,6 +2035,7 @@ fn inline_enable_with_retry(state: &AppState) {
         std::thread::sleep(Duration::from_millis(500));
         if let Err(e2) = device::enable(&target) {
             error!("inline_enable_with_retry: second ENABLE failed: {}", e2);
+            release_stuck_modifiers();
             return;
         }
     }
@@ -1827,6 +2062,7 @@ fn inline_enable_with_retry(state: &AppState) {
             error!("inline_enable_with_retry: verify error: {}", e);
         }
     }
+    release_stuck_modifiers();
 }
 
 /// Update tray tooltip (Invariant I12).
@@ -1886,8 +2122,8 @@ fn log_resolve_dump(result: &device::ResolveResult) {
 /// the OS never sees the KEYUP because the device disappeared mid-press. This causes phantom
 /// modifiers on subsequent typing (e.g., capitals, hotkeys firing).
 ///
-/// **Fix:** After every successful `device::disable()`, send synthetic KEYUP events for all
-/// eight standard modifiers: LShift, RShift, LCtrl, RCtrl, LAlt, RAlt, LWin, RWin.
+/// **Fix:** Send synthetic scancode KEYUP events for all eight standard
+/// modifiers: LShift, RShift, LCtrl, RCtrl, LAlt, RAlt, LWin, RWin.
 ///
 /// **Sentinel:** Each synthetic event is tagged with `SWITCHBOARD_SYNTHETIC_SENTINEL` in
 /// `dwExtraInfo` so any future WH_KEYBOARD_LL hook can identify and pass through our own
@@ -1897,49 +2133,119 @@ fn log_resolve_dump(result: &device::ResolveResult) {
 /// already disabled and the user is stuck — log the error and continue. Synthetic KEYUP
 /// for a key that is not held is a harmless no-op at the OS level.
 ///
-/// **Invocation:** Called immediately after `device::disable_and_verify` returns success
-/// in the worker thread (Cmd::Disable handler).
+/// **Invocation:** Called after disable and enable transitions so either keyboard
+/// disappearing mid-modifier cannot leave Windows with a stale modifier down.
 fn release_stuck_modifiers() {
-    const MODS: [VIRTUAL_KEY; 8] = [
-        VK_LSHIFT,
-        VK_RSHIFT,
-        VK_LCONTROL,
-        VK_RCONTROL,
-        VK_LMENU,
-        VK_RMENU,
-        VK_LWIN,
-        VK_RWIN,
+    #[derive(Clone, Copy)]
+    struct ModifierKey {
+        name: &'static str,
+        scan: u16,
+        extended: bool,
+    }
+
+    const MODS: [ModifierKey; 8] = [
+        ModifierKey {
+            name: "LShift",
+            scan: 0x2A,
+            extended: false,
+        },
+        ModifierKey {
+            name: "RShift",
+            scan: 0x36,
+            extended: false,
+        },
+        ModifierKey {
+            name: "LCtrl",
+            scan: 0x1D,
+            extended: false,
+        },
+        ModifierKey {
+            name: "RCtrl",
+            scan: 0x1D,
+            extended: true,
+        },
+        ModifierKey {
+            name: "LAlt",
+            scan: 0x38,
+            extended: false,
+        },
+        ModifierKey {
+            name: "RAlt",
+            scan: 0x38,
+            extended: true,
+        },
+        ModifierKey {
+            name: "LWin",
+            scan: 0x5B,
+            extended: true,
+        },
+        ModifierKey {
+            name: "RWin",
+            scan: 0x5C,
+            extended: true,
+        },
     ];
 
     let mut inputs: [INPUT; 8] = unsafe { std::mem::zeroed() };
 
-    for (i, vk) in MODS.iter().enumerate() {
+    for (i, key) in MODS.iter().enumerate() {
+        let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+        if key.extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
         inputs[i].r#type = INPUT_KEYBOARD;
         inputs[i].Anonymous.ki = KEYBDINPUT {
-            wVk: *vk,
-            wScan: 0,
-            dwFlags: KEYEVENTF_KEYUP,
+            wVk: VIRTUAL_KEY(0),
+            wScan: key.scan,
+            dwFlags: flags,
             time: 0,
             dwExtraInfo: SWITCHBOARD_SYNTHETIC_SENTINEL,
         };
     }
 
     unsafe {
-        match SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) {
-            0 => {
-                // SendInput failed — log but do NOT panic (keyboard is already disabled)
+        let mut sent_total = 0usize;
+        for attempt in 1..=3 {
+            if sent_total >= inputs.len() {
+                break;
+            }
+
+            let sent = SendInput(&inputs[sent_total..], std::mem::size_of::<INPUT>() as i32);
+            if sent == 0 {
                 let err = windows::Win32::Foundation::GetLastError();
                 warn!(
-                    "release_stuck_modifiers: SendInput failed (GetLastError=0x{:08X})",
+                    "release_stuck_modifiers: SendInput failed on attempt {} after {}/{} events (GetLastError=0x{:08X})",
+                    attempt,
+                    sent_total,
+                    inputs.len(),
                     err.0
                 );
+                break;
             }
-            count => {
-                info!(
-                    "release_stuck_modifiers: injected {} KEYUP events (sentinel: 0x{:X})",
-                    count, SWITCHBOARD_SYNTHETIC_SENTINEL
+
+            sent_total += (sent as usize).min(inputs.len() - sent_total);
+            if sent_total < inputs.len() {
+                warn!(
+                    "release_stuck_modifiers: partial SendInput on attempt {} ({}/{} events sent)",
+                    attempt,
+                    sent_total,
+                    inputs.len()
                 );
             }
+        }
+
+        if sent_total == inputs.len() {
+            let names = MODS.iter().map(|m| m.name).collect::<Vec<_>>().join(",");
+            info!(
+                "release_stuck_modifiers: injected {} scancode KEYUP events [{}] (sentinel: 0x{:X})",
+                sent_total, names, SWITCHBOARD_SYNTHETIC_SENTINEL
+            );
+        } else {
+            warn!(
+                "release_stuck_modifiers: only injected {}/{} scancode KEYUP events",
+                sent_total,
+                inputs.len()
+            );
         }
     }
 }
@@ -1947,38 +2253,97 @@ fn release_stuck_modifiers() {
 /// Worker thread main loop (SetupAPI operations).
 /// Receives commands via mpsc, performs SetupAPI calls, posts results back to main thread.
 /// threading model.
-fn worker_thread_main(rx: mpsc::Receiver<Cmd>) {
+fn worker_thread_main(rx: mpsc::Receiver<Cmd>, cancel_generation: Arc<AtomicU64>) {
     info!("Worker thread started");
     loop {
         match rx.recv() {
             Ok(cmd) => match cmd {
-                Cmd::Enable { op_id } => {
+                Cmd::Enable {
+                    op_id,
+                    release_modifiers,
+                } => {
                     info!("Worker: Cmd::Enable (op_id={})", op_id);
                     let target = match device::resolve() {
                         device::ResolveResult::Ok(t) => t,
                         other => {
                             warn!("Worker: resolve failed for Enable: {:?}", other);
+                            if release_modifiers {
+                                release_stuck_modifiers();
+                            }
                             continue;
                         }
                     };
                     if let Err(e) = device::enable(&target) {
                         warn!("Worker: ENABLE failed: {}", e);
                     }
+                    match device::current_state(&target) {
+                        Ok(device::KeyboardState::Enabled) => {
+                            info!("Worker: ENABLE verify Enabled (op_id={})", op_id);
+                        }
+                        Ok(device::KeyboardState::Disabled) => {
+                            warn!("Worker: ENABLE verify still Disabled (op_id={})", op_id);
+                        }
+                        Err(e) => {
+                            warn!("Worker: ENABLE verify failed (op_id={}): {}", op_id, e);
+                        }
+                    }
+                    if release_modifiers {
+                        release_stuck_modifiers();
+                    }
                     // Fire-and-forget (no result posted for Enable)
                 }
                 Cmd::Disable { target, op_id } => {
+                    let _disable_pending = WorkerDisablePendingGuard;
+                    let latest_cancel_generation = cancel_generation.load(Ordering::SeqCst);
+                    if op_id < latest_cancel_generation {
+                        info!(
+                            "Worker: dropping canceled Cmd::Disable op_id={} < cancel_generation={}",
+                            op_id, latest_cancel_generation
+                        );
+                        continue;
+                    }
+
                     // Atomic disable+verify
                     info!("Worker: Cmd::Disable (op_id={})", op_id);
                     let (disable_res, state_res) = device::disable_and_verify(&target);
-                    let (disable_ok, verify_state, err) = match (&disable_res, &state_res) {
-                        (Ok(()), Ok(state)) => (true, Some(*state), None),
-                        (Err(e), _) => (false, None, Some(e.to_string())),
-                        (Ok(()), Err(e)) => (true, None, Some(format!("verify failed: {}", e))),
+                    let disable_ok = disable_res.is_ok();
+                    let verify_state = state_res.as_ref().ok().copied();
+                    let err = match (&disable_res, &state_res) {
+                        (Ok(()), Ok(_)) => None,
+                        (Err(e), Ok(_)) => Some(e.to_string()),
+                        (Ok(()), Err(e)) => Some(format!("verify failed: {}", e)),
+                        (Err(disable_err), Err(verify_err)) => Some(format!(
+                            "disable failed: {}; verify failed: {}",
+                            disable_err, verify_err
+                        )),
                     };
 
-                    // If disable succeeded and verified Disabled, flush stuck modifiers
-                    if disable_ok && verify_state == Some(device::KeyboardState::Disabled) {
+                    if verify_state == Some(device::KeyboardState::Disabled) {
                         release_stuck_modifiers();
+                    }
+
+                    let latest_cancel_generation = cancel_generation.load(Ordering::SeqCst);
+                    if op_id < latest_cancel_generation {
+                        warn!(
+                            "Worker: Cmd::Disable op_id={} was canceled during execution (cancel_generation={}) — re-enabling",
+                            op_id, latest_cancel_generation
+                        );
+                        if let Err(e) = device::enable(&target) {
+                            error!("Worker: stale-disable recovery ENABLE failed: {}", e);
+                        } else {
+                            release_stuck_modifiers();
+                            match device::current_state(&target) {
+                                Ok(device::KeyboardState::Enabled) => {
+                                    info!("Worker: stale-disable recovery verified Enabled");
+                                }
+                                Ok(device::KeyboardState::Disabled) => {
+                                    error!("Worker: stale-disable recovery still Disabled");
+                                }
+                                Err(e) => {
+                                    error!("Worker: stale-disable recovery verify failed: {}", e);
+                                }
+                            }
+                        }
                     }
 
                     // Post result to main thread (leak Box as LPARAM, main thread frees it)
