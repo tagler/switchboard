@@ -1,6 +1,6 @@
 [package]
 name = "switchboard"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.90"
 description = "Windows ARM64 tray app that disables the Surface Laptop 7 internal keyboard while a Bluetooth keyboard is connected."

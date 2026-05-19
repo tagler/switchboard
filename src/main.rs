@@ -125,6 +125,7 @@ enum Cmd {
 struct DisableResult {
     op_id: u64,
     disable_ok: bool,
+    disable_changed: bool,
     verify_state: Option<device::KeyboardState>,
     err: Option<String>,
 }
@@ -1549,8 +1550,8 @@ fn handle_worker_result(state: &mut AppState, result: DisableResult) {
     }
 
     info!(
-        "Worker result op_id={}: disable_ok={}, verify_state={:?}, err={:?}",
-        result.op_id, result.disable_ok, result.verify_state, result.err
+        "Worker result op_id={}: disable_ok={}, disable_changed={}, verify_state={:?}, err={:?}",
+        result.op_id, result.disable_ok, result.disable_changed, result.verify_state, result.err
     );
 
     match result.verify_state {
@@ -2209,11 +2210,12 @@ fn log_resolve_dump(result: &device::ResolveResult) {
 /// injections (avoid recursive blocking).
 ///
 /// **Infallibility:** This function MUST NOT panic. If `SendInput` fails, the keyboard is
-/// already disabled and the user is stuck — log the error and continue. Synthetic KEYUP
-/// for a key that is not held is a harmless no-op at the OS level.
+/// already disabled and the user is stuck, so log the error and continue.
 ///
-/// **Invocation:** Called after disable and enable transitions so either keyboard
-/// disappearing mid-modifier cannot leave Windows with a stale modifier down.
+/// **Invocation:** Called after real or uncertain disable/enable transitions so either
+/// keyboard disappearing mid-modifier cannot leave Windows with a stale modifier down.
+/// Do not call this as periodic housekeeping: a synthetic Alt KEYUP while the user is
+/// typing can activate menus if Windows currently believes Alt is down.
 fn release_stuck_modifiers() {
     #[derive(Clone, Copy)]
     struct ModifierKey {
@@ -2329,11 +2331,29 @@ fn release_stuck_modifiers() {
     }
 }
 
+fn should_release_modifiers_after_disable(
+    disable_result: &std::result::Result<device::DisableOutcome, device::DeviceError>,
+    verify_state: Option<device::KeyboardState>,
+    cleanup_pending_after_failed_reeval: bool,
+) -> bool {
+    if verify_state != Some(device::KeyboardState::Disabled) {
+        return false;
+    }
+
+    match disable_result {
+        Ok(outcome) if outcome.changed_config_flag() => true,
+        Ok(outcome) if cleanup_pending_after_failed_reeval && outcome.reeval_succeeded() => true,
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
 /// Worker thread main loop (SetupAPI operations).
 /// Receives commands via mpsc, performs SetupAPI calls, posts results back to main thread.
 /// threading model.
 fn worker_thread_main(rx: mpsc::Receiver<Cmd>, cancel_generation: Arc<AtomicU64>) {
     info!("Worker thread started");
+    let mut cleanup_pending_after_failed_disable_reeval = false;
     loop {
         match rx.recv() {
             Ok(cmd) => match cmd {
@@ -2386,19 +2406,52 @@ fn worker_thread_main(rx: mpsc::Receiver<Cmd>, cancel_generation: Arc<AtomicU64>
                     info!("Worker: Cmd::Disable (op_id={})", op_id);
                     let (disable_res, state_res) = device::disable_and_verify(&target);
                     let disable_ok = disable_res.is_ok();
+                    let disable_changed = disable_res
+                        .as_ref()
+                        .map(|outcome| outcome.changed_config_flag())
+                        .unwrap_or(false);
+                    let reeval_succeeded = disable_res
+                        .as_ref()
+                        .map(|outcome| outcome.reeval_succeeded())
+                        .unwrap_or(false);
                     let verify_state = state_res.as_ref().ok().copied();
+                    let release_modifiers_after_disable = should_release_modifiers_after_disable(
+                        &disable_res,
+                        verify_state,
+                        cleanup_pending_after_failed_disable_reeval,
+                    );
                     let err = match (&disable_res, &state_res) {
-                        (Ok(()), Ok(_)) => None,
+                        (Ok(_), Ok(_)) => None,
                         (Err(e), Ok(_)) => Some(e.to_string()),
-                        (Ok(()), Err(e)) => Some(format!("verify failed: {}", e)),
+                        (Ok(_), Err(e)) => Some(format!("verify failed: {}", e)),
                         (Err(disable_err), Err(verify_err)) => Some(format!(
                             "disable failed: {}; verify failed: {}",
                             disable_err, verify_err
                         )),
                     };
 
-                    if verify_state == Some(device::KeyboardState::Disabled) {
+                    if release_modifiers_after_disable {
                         release_stuck_modifiers();
+                    } else if verify_state == Some(device::KeyboardState::Disabled) {
+                        info!("Worker: skipping modifier cleanup for already-disabled no-op");
+                    }
+
+                    match verify_state {
+                        Some(device::KeyboardState::Disabled) if !reeval_succeeded => {
+                            cleanup_pending_after_failed_disable_reeval = true;
+                            warn!(
+                                "Worker: disable verified Disabled after failed/unknown re-eval; will release modifiers on next successful re-eval"
+                            );
+                        }
+                        Some(device::KeyboardState::Disabled)
+                            if release_modifiers_after_disable =>
+                        {
+                            cleanup_pending_after_failed_disable_reeval = false;
+                        }
+                        Some(device::KeyboardState::Enabled) => {
+                            cleanup_pending_after_failed_disable_reeval = false;
+                        }
+                        _ => {}
                     }
 
                     let latest_cancel_generation = cancel_generation.load(Ordering::SeqCst);
@@ -2429,6 +2482,7 @@ fn worker_thread_main(rx: mpsc::Receiver<Cmd>, cancel_generation: Arc<AtomicU64>
                     let result = Box::new(DisableResult {
                         op_id,
                         disable_ok,
+                        disable_changed,
                         verify_state,
                         err,
                     });
@@ -2757,5 +2811,74 @@ mod paths_equal_tests {
     #[test]
     fn test_paths_equal_different() {
         assert!(!paths_equal(Path::new(r"C:\foo"), Path::new(r"C:\bar")));
+    }
+
+    #[test]
+    fn test_modifier_cleanup_after_actual_disable() {
+        assert!(should_release_modifiers_after_disable(
+            &Ok(device::DisableOutcome::DisabledNow {
+                reeval_succeeded: true
+            }),
+            Some(device::KeyboardState::Disabled),
+            false
+        ));
+    }
+
+    #[test]
+    fn test_modifier_cleanup_after_uncertain_disabled_result() {
+        assert!(should_release_modifiers_after_disable(
+            &Err(device::DeviceError::DeviceNotFound),
+            Some(device::KeyboardState::Disabled),
+            false
+        ));
+    }
+
+    #[test]
+    fn test_modifier_cleanup_skips_already_disabled_no_op() {
+        assert!(!should_release_modifiers_after_disable(
+            &Ok(device::DisableOutcome::WasAlreadyDisabled {
+                reeval_succeeded: true
+            }),
+            Some(device::KeyboardState::Disabled),
+            false
+        ));
+    }
+
+    #[test]
+    fn test_modifier_cleanup_runs_when_failed_reeval_self_heals() {
+        assert!(should_release_modifiers_after_disable(
+            &Ok(device::DisableOutcome::WasAlreadyDisabled {
+                reeval_succeeded: true
+            }),
+            Some(device::KeyboardState::Disabled),
+            true
+        ));
+    }
+
+    #[test]
+    fn test_modifier_cleanup_waits_for_successful_reeval() {
+        assert!(!should_release_modifiers_after_disable(
+            &Ok(device::DisableOutcome::WasAlreadyDisabled {
+                reeval_succeeded: false
+            }),
+            Some(device::KeyboardState::Disabled),
+            true
+        ));
+    }
+
+    #[test]
+    fn test_modifier_cleanup_skips_when_not_verified_disabled() {
+        assert!(!should_release_modifiers_after_disable(
+            &Ok(device::DisableOutcome::DisabledNow {
+                reeval_succeeded: true
+            }),
+            Some(device::KeyboardState::Enabled),
+            false
+        ));
+        assert!(!should_release_modifiers_after_disable(
+            &Err(device::DeviceError::DeviceNotFound),
+            None,
+            false
+        ));
     }
 }

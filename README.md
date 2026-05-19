@@ -260,7 +260,7 @@ Checked (✓) = app monitors BLE and disables keyboard on connect. Unchecked = i
 - **Cold-start unconditional ENABLE.** Every time the app launches, it unconditionally re-enables the keyboard *before* checking Nuphy state. Crash recovery is automatic on next launch.
 - **Quit always restores.** Right-click tray → Quit always re-enables the keyboard before exiting, even if the app's background thread is stuck.
 - **Lock-screen guard.** Lock, suspend, lid-close, display-off, logoff, and shutdown invalidate pending disable work and re-enable the internal keyboard. Auto-disable resumes after unlock, or after Windows reports the display is on and SwitchBoard confirms the normal `Default` input desktop is active when Windows never reported a lock event.
-- **Modifier cleanup.** SwitchBoard sends synthetic key-up events for Shift, Ctrl, Alt, and Win around keyboard state changes so a modifier held during enable/disable is less likely to stick.
+- **Modifier cleanup.** SwitchBoard sends synthetic key-up events for Shift, Ctrl, Alt, and Win around real or uncertain keyboard state changes so a modifier held during enable/disable is less likely to stick. Clean already-disabled sanity checks do not inject modifier events.
 - **Best-effort within Windows session.** Recovery for pre-OS scenarios (BitLocker, UEFI) requires USB keyboard.
 
 ## License

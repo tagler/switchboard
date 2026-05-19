@@ -76,7 +76,7 @@ Set `desired_active=false` → publish shutdown-prepared state, cancel queued di
 
 ### 5. 20 s sanity timer
 
-If no disable inhibit is active AND session active → `apply_policy()`. `resume_pending` clears only after explicit unlock, display-on, or user-present resume has occurred, and the current input desktop is confirmed to be the normal `Default` desktop. There is no timeout-based auto-clear, because a missed or delayed lock event must fail open rather than re-disable the internal keyboard at the login screen. Probe worker liveness: if `worker_handle.is_finished() == true` → set `worker_dead=true`, route future ENABLEs inline. Cost: one `ConnectionStatus` read + `WTSQuerySessionInformation` every 20 s when active; when `resume_pending` is set after a positive display/user-present signal, also one `OpenInputDesktop`/`GetUserObjectInformationW(UOI_NAME)` check.
+If no disable inhibit is active AND session active → `apply_policy()`. `resume_pending` clears only after explicit unlock, display-on, or user-present resume has occurred, and the current input desktop is confirmed to be the normal `Default` desktop. There is no timeout-based auto-clear, because a missed or delayed lock event must fail open rather than re-disable the internal keyboard at the login screen. Probe worker liveness: if `worker_handle.is_finished() == true` → set `worker_dead=true`, route future ENABLEs inline. Cost: one `ConnectionStatus` read + `WTSQuerySessionInformation` every 20 s when active; when `resume_pending` is set after a positive display/user-present signal, also one `OpenInputDesktop`/`GetUserObjectInformationW(UOI_NAME)` check. A clean tick that finds the keyboard already disabled is not a modifier-cleanup transition, so it must not inject Alt/Ctrl/Win key-up events while the user is typing. If a prior disable verified Disabled after a failed or unknown PnP re-evaluation, the next successful already-disabled re-evaluation releases modifiers once because that retry may be when the HID stack actually detaches.
 
 ---
 
@@ -87,7 +87,7 @@ If no disable inhibit is active AND session active → `apply_policy()`. `resume
 - **Message-loop thread:** owns tray, hidden top-level message-only window, BLE-callback receipt, sanity timer, `apply_policy()`, state mutations (`desired_active`, `current_generation`, `op_id`). Calls SetupAPI only in the documented exception cases (cold-start ENABLE before worker exists, `--recover`, fail-open lock/suspend/lid/display-off ENABLE, worker-dead ENABLE fallback, and Quit / end-session / shutdown cleanup).
 - **SetupAPI worker thread:** services `mpsc::Receiver<Cmd>` (`Cmd = Enable | Disable | Shutdown`). Posts results via `PostMessage(WM_APP+3)`. Loop ignores stale results. Single worker serializes SetupAPI calls.
 
-**Disable + verify contract:** `Cmd::Disable` performs disable + post-condition verify on the worker thread atomically and posts a single `WM_APP+3` message carrying `{op_id, disable_ok: bool, verify_state}`.
+**Disable + verify contract:** `Cmd::Disable` performs disable + post-condition verify on the worker thread atomically and posts a single `WM_APP+3` message carrying `{op_id, disable_ok: bool, disable_changed: bool, verify_state}`. `disable_changed=false` for clean already-disabled policy ticks; those ticks may retry PnP re-evaluation but must not inject synthetic modifier key-up events. A one-shot cleanup is allowed after a previous failed or unknown re-evaluation self-heals.
 
 ---
 

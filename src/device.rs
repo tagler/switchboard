@@ -85,6 +85,13 @@ pub enum KeyboardState {
     Disabled,
 }
 
+/// Prior keyboard state observed while changing CONFIGFLAG_DISABLED.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigFlagPriorState {
+    Enabled,
+    Disabled,
+}
+
 /// Result of `enable()` operation indicating pre-enable state.
 ///
 /// Used for crash detection: if device was disabled at startup and we had to enable it,
@@ -95,6 +102,28 @@ pub enum EnableOutcome {
     WasAlreadyEnabled,
     /// Device was disabled (ConfigFlags had CONFIGFLAG_DISABLED set before enable).
     WasDisabled,
+}
+
+/// Result of `disable()` operation indicating whether disable changed state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisableOutcome {
+    /// Device was enabled before disable, so CONFIGFLAG_DISABLED changed.
+    DisabledNow { reeval_succeeded: bool },
+    /// Device already had CONFIGFLAG_DISABLED set before this disable call.
+    WasAlreadyDisabled { reeval_succeeded: bool },
+}
+
+impl DisableOutcome {
+    pub fn changed_config_flag(self) -> bool {
+        matches!(self, Self::DisabledNow { .. })
+    }
+
+    pub fn reeval_succeeded(self) -> bool {
+        match self {
+            Self::DisabledNow { reeval_succeeded }
+            | Self::WasAlreadyDisabled { reeval_succeeded } => reeval_succeeded,
+        }
+    }
 }
 
 /// Result of `resolve()` predicate matching.
@@ -667,7 +696,10 @@ fn find_device_by_instance_id(
 ///
 /// This is the registry-based disable mechanism required for Surface devices that block
 /// DICS_DISABLE operations with ERROR_NOT_DISABLEABLE (0xE0000231).
-fn write_config_flag(instance_id: &str, disabled: bool) -> Result<EnableOutcome, DeviceError> {
+fn write_config_flag(
+    instance_id: &str,
+    disabled: bool,
+) -> Result<ConfigFlagPriorState, DeviceError> {
     let registry_path = format!("SYSTEM\\CurrentControlSet\\Enum\\{}", instance_id);
     let registry_path_wide: Vec<u16> = registry_path
         .encode_utf16()
@@ -746,12 +778,12 @@ fn write_config_flag(instance_id: &str, disabled: bool) -> Result<EnableOutcome,
             "config_flags: {} unchanged at 0x{:08X}",
             instance_id, old_flags
         );
-        let outcome = if was_disabled {
-            EnableOutcome::WasDisabled
+        let prior_state = if was_disabled {
+            ConfigFlagPriorState::Disabled
         } else {
-            EnableOutcome::WasAlreadyEnabled
+            ConfigFlagPriorState::Enabled
         };
-        return Ok(outcome);
+        return Ok(prior_state);
     }
 
     let set_result = unsafe {
@@ -788,12 +820,12 @@ fn write_config_flag(instance_id: &str, disabled: bool) -> Result<EnableOutcome,
         instance_id, old_flags, new_flags
     );
 
-    let outcome = if was_disabled {
-        EnableOutcome::WasDisabled
+    let prior_state = if was_disabled {
+        ConfigFlagPriorState::Disabled
     } else {
-        EnableOutcome::WasAlreadyEnabled
+        ConfigFlagPriorState::Enabled
     };
-    Ok(outcome)
+    Ok(prior_state)
 }
 
 /// Trigger PnP re-evaluation after registry change.
@@ -920,7 +952,7 @@ fn trigger_reeval(
 ///
 /// **Worker thread only**, except for Quit fallback and `--recover` inline paths.
 pub fn enable(target: &Target) -> Result<EnableOutcome, DeviceError> {
-    let outcome = write_config_flag(&target.instance_id, false)?;
+    let prior_state = write_config_flag(&target.instance_id, false)?;
 
     let devinfo_set = DeviceInfoSet::new(&GUID_DEVCLASS_KEYBOARD, DIGCF_PRESENT)?;
     let devinfo_data = find_device_by_instance_id(devinfo_set.handle(), &target.instance_id)?;
@@ -934,6 +966,10 @@ pub fn enable(target: &Target) -> Result<EnableOutcome, DeviceError> {
     }
 
     info!("enable: device {} enabled successfully", target.instance_id);
+    let outcome = match prior_state {
+        ConfigFlagPriorState::Enabled => EnableOutcome::WasAlreadyEnabled,
+        ConfigFlagPriorState::Disabled => EnableOutcome::WasDisabled,
+    };
     Ok(outcome)
 }
 
@@ -948,25 +984,37 @@ pub fn enable(target: &Target) -> Result<EnableOutcome, DeviceError> {
 /// **Worker thread only**., caller MUST invoke `disable_and_verify` instead
 /// of calling `disable()` + `current_state()` separately, to ensure atomicity of the
 /// disable+verify operation (single WM_APP+3 message posted to main thread).
-pub fn disable(target: &Target) -> Result<(), DeviceError> {
-    write_config_flag(&target.instance_id, true)?;
+pub fn disable(target: &Target) -> Result<DisableOutcome, DeviceError> {
+    let prior_state = write_config_flag(&target.instance_id, true)?;
 
     let devinfo_set = DeviceInfoSet::new(&GUID_DEVCLASS_KEYBOARD, DIGCF_PRESENT)?;
     let devinfo_data = find_device_by_instance_id(devinfo_set.handle(), &target.instance_id)?;
 
     // Try to trigger re-evaluation, but registry write is authoritative
-    if let Err(e) = trigger_reeval(devinfo_set.handle(), &devinfo_data, &target.instance_id) {
-        warn!(
-            "disable: trigger_reeval failed for {} (non-fatal): {:?}",
-            target.instance_id, e
-        );
-    }
+    // Run this even for WasAlreadyDisabled so a prior non-fatal re-eval failure
+    // can self-heal on the next policy tick.
+    let reeval_succeeded =
+        match trigger_reeval(devinfo_set.handle(), &devinfo_data, &target.instance_id) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(
+                    "disable: trigger_reeval failed for {} (non-fatal): {:?}",
+                    target.instance_id, e
+                );
+                false
+            }
+        };
+
+    let outcome = match prior_state {
+        ConfigFlagPriorState::Enabled => DisableOutcome::DisabledNow { reeval_succeeded },
+        ConfigFlagPriorState::Disabled => DisableOutcome::WasAlreadyDisabled { reeval_succeeded },
+    };
 
     info!(
-        "disable: device {} disabled successfully",
-        target.instance_id
+        "disable: device {} disabled successfully ({:?})",
+        target.instance_id, outcome
     );
-    Ok(())
+    Ok(outcome)
 }
 
 /// Read the current enabled/disabled state of the target keyboard device.
@@ -1037,7 +1085,10 @@ pub fn current_state(target: &Target) -> Result<KeyboardState, DeviceError> {
 /// - The verify step re-reads `CONFIGFLAG_DISABLED` from registry, ensuring ground-truth state.
 pub fn disable_and_verify(
     target: &Target,
-) -> (Result<(), DeviceError>, Result<KeyboardState, DeviceError>) {
+) -> (
+    Result<DisableOutcome, DeviceError>,
+    Result<KeyboardState, DeviceError>,
+) {
     let disable_result = disable(target);
     let verify_result = current_state(target);
     (disable_result, verify_result)
