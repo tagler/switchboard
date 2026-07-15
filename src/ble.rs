@@ -1,31 +1,30 @@
-//! BLE connection monitoring for the Nuphy Air75 V3 keyboard.
+//! BLE connection monitoring for every paired Nuphy Air75 V3 Bluetooth mode.
 //!
-//! This module implements the BLE detection strategy described in ARCHITECTURE.md.
-//! It wraps `BluetoothLEDevice::FromBluetoothAddressAsync` against a runtime-configured BD_ADDR
-//! (loaded from the `SWITCHBOARD_NUPHY_BD_ADDR` env var, or a `.env` file next to the exe / in
-//! the current dir) and subscribes to `ConnectionStatusChanged` events, posting `WM_APP+1`
-//! to the message loop on every state transition.
+//! The keyboard exposes three independent Bluetooth slots named `Air75 V3-1`,
+//! `Air75 V3-2`, and `Air75 V3-3`. Each slot has its own Bluetooth address, and
+//! re-pairing a slot can replace that address. This module discovers all paired
+//! devices with those exact names and subscribes to each device's
+//! `ConnectionStatusChanged` event, posting `WM_APP+1` to the message loop on
+//! every state transition.
 //!
-//! ## Why runtime config (not a hardcoded constant)?
-//!
-//! A Bluetooth MAC is owner-specific PII (it persists per device, can be used to track
-//! the keyboard across networks, and uniquely identifies the owner's hardware). To keep
-//! the source tree commit-safe, the BD_ADDR is supplied at runtime and never appears in
-//! version-controlled files. See `.env.example` for the expected format.
+//! `SWITCHBOARD_NUPHY_BD_ADDR` remains an optional compatibility fallback for
+//! renamed devices. A stale configured address never blocks devices discovered
+//! by name.
 //!
 //! ## Key Design Decisions
 //!
 //! - **No polling, no timers, no threads** — pure event-driven. The sanity timer lives in main.rs.
-//! - **Event-token lifecycle** — Token stored in `BleHandle`; Drop unsubscribes (RAII).
-//! - **NotConfigured handling** — If `SWITCHBOARD_NUPHY_BD_ADDR` is unset/unparseable, return
-//!   `BleError::NotConfigured`. Caller logs loudly and treats `is_connected()` as always-false
-//!   for the entire session (same fail-open posture as `NotPaired`).
-//! - **NotPaired handling** — If `FromBluetoothAddressAsync` returns null device (never paired),
-//!   return `BleError::NotPaired`. Same fail-open behavior.
-//! - **`is_connected` fresh read** — Never cached Each call queries `ConnectionStatus`
-//!   afresh. On error, logs at warn and returns `false` (fail-safe: treat as not connected → ENABLE).
-//! - **HWND passing is sound** — HWND is Copy. PostMessage is thread-safe. Message loop is always
-//!   alive while BleHandle lives.
+//! - **Exact name allowlist** - Near matches never trigger a keyboard disable.
+//! - **Multi-device monitoring** - `is_connected()` returns true when any paired
+//!   Air75 slot is connected.
+//! - **Optional address fallback** - The runtime MAC configuration is additive,
+//!   not required.
+//! - **Fresh reads** - `is_connected()` queries each device's
+//!   `ConnectionStatus` afresh. Errors are treated as disconnected.
+//! - **Event-token lifecycle** - Every token is stored and unsubscribed before
+//!   COM is uninitialized.
+//! - **HWND passing is sound** - The callback captures `HWND` as `isize` and
+//!   reconstructs it before calling thread-safe `PostMessageW`.
 //!
 //! ## Proven Pattern
 //!
@@ -33,15 +32,17 @@
 //! Nuphy power-cycle (OFF ~5s, ON ~10s, OFF ~5s). Event fires reliably on Connected⇄Disconnected.
 
 use log::{error, info, warn};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use windows::core::*;
 use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothLEDevice};
+use windows::Devices::Enumeration::DeviceInformation;
 use windows::Foundation::TypedEventHandler;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-/// Env var name carrying the target Bluetooth MAC address.
+/// Env var name carrying an optional fallback Bluetooth MAC address.
 ///
 /// Accepted formats (case-insensitive):
 ///   - Hex with prefix:   `0xAABBCCDDEEFF`
@@ -49,6 +50,12 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 ///   - Colon-separated MAC:      `AA:BB:CC:DD:EE:FF`
 ///   - Hyphen-separated MAC:     `AA-BB-CC-DD-EE-FF`
 pub const BD_ADDR_ENV: &str = "SWITCHBOARD_NUPHY_BD_ADDR";
+
+const NUPHY_DEVICE_NAMES: [&str; 3] = ["Air75 V3-1", "Air75 V3-2", "Air75 V3-3"];
+
+fn is_supported_nuphy_name(name: &str) -> bool {
+    NUPHY_DEVICE_NAMES.contains(&name)
+}
 
 /// Window message for BLE connection state changes (WM_APP+1).
 ///
@@ -59,13 +66,7 @@ pub const WM_BLE_CONNECTION_CHANGED: u32 = windows::Win32::UI::WindowsAndMessagi
 /// BLE subsystem errors.
 #[derive(Debug)]
 pub enum BleError {
-    /// `SWITCHBOARD_NUPHY_BD_ADDR` is not set (and no `.env` file supplied it), or its
-    /// value couldn't be parsed as a Bluetooth MAC. Caller should log loudly and treat
-    /// `is_connected()` as always-false for the session.
-    NotConfigured,
-
-    /// The Nuphy has never been paired on this machine. `FromBluetoothAddressAsync` returned null.
-    /// Caller should log loudly and treat `is_connected()` as always-false for the session.
+    /// No paired Air75 V3 Bluetooth mode could be resolved.
     NotPaired,
 
     /// WinRT call failed. Includes the API name and HRESULT for diagnostics.
@@ -75,12 +76,10 @@ pub enum BleError {
 impl std::fmt::Display for BleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BleError::NotConfigured => write!(
+            BleError::NotPaired => write!(
                 f,
-                "Nuphy BD_ADDR not configured (set {} env var or add it to .env)",
-                BD_ADDR_ENV
+                "no paired Air75 V3-1, Air75 V3-2, or Air75 V3-3 device found"
             ),
-            BleError::NotPaired => write!(f, "Nuphy not paired on this machine"),
             BleError::WinRTFailure { api, hr } => write!(f, "{} failed (HRESULT {:#x})", api, hr),
         }
     }
@@ -97,78 +96,289 @@ impl From<Error> for BleError {
     }
 }
 
-/// RAII handle for the BLE subscription. Drop unsubscribes the event.
-pub struct BleHandle {
+fn winrt_failure(api: &'static str, error: Error) -> BleError {
+    BleError::WinRTFailure {
+        api,
+        hr: error.code().0,
+    }
+}
+
+struct MonitoredDevice {
     device: BluetoothLEDevice,
     token: windows::Foundation::EventRegistrationToken,
+    name: String,
+}
+
+impl Drop for MonitoredDevice {
+    fn drop(&mut self) {
+        if let Err(e) = self.device.RemoveConnectionStatusChanged(self.token) {
+            error!(
+                "BLE: failed to unsubscribe {} ConnectionStatusChanged (HRESULT {:#x})",
+                self.name,
+                e.code().0
+            );
+        } else {
+            info!("BLE: unsubscribed {} ConnectionStatusChanged", self.name);
+        }
+    }
+}
+
+/// RAII handle for all discovered Air75 V3 BLE subscriptions.
+pub struct BleHandle {
+    devices: Vec<MonitoredDevice>,
 }
 
 impl BleHandle {
-    /// Check if the Nuphy is currently connected.
+    /// Check if any paired Air75 V3 Bluetooth mode is currently connected.
     ///
-    /// **Fresh read, never cached ** Each call queries `ConnectionStatus` afresh.
+    /// Each call queries `ConnectionStatus` afresh.
     /// Returns `true` if `ConnectionStatus == Connected`, `false` otherwise (including on error).
     ///
     /// On error, logs at warn and returns `false` (fail-safe: treat as not connected → ENABLE).
     pub fn is_connected(&self) -> bool {
-        match self.device.ConnectionStatus() {
-            Ok(BluetoothConnectionStatus::Connected) => true,
-            Ok(_) => false,
-            Err(e) => {
-                warn!(
-                    "BLE: ConnectionStatus() failed (HRESULT {:#x}), treating as disconnected",
-                    e.code().0
-                );
-                false
+        for monitored in &self.devices {
+            match monitored.device.ConnectionStatus() {
+                Ok(BluetoothConnectionStatus::Connected) => return true,
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(
+                        "BLE: {} ConnectionStatus() failed (HRESULT {:#x}), treating that mode as disconnected",
+                        monitored.name,
+                        e.code().0
+                    );
+                }
             }
         }
+        false
     }
 }
 
 impl Drop for BleHandle {
     fn drop(&mut self) {
-        if let Err(e) = self.device.RemoveConnectionStatusChanged(self.token) {
-            error!(
-                "BLE: failed to unsubscribe ConnectionStatusChanged (HRESULT {:#x})",
-                e.code().0
-            );
-        } else {
-            info!("BLE: unsubscribed ConnectionStatusChanged");
-        }
-        // Balance the CoInitializeEx in start() now that the device and event
-        // subscription are being torn down.
+        self.devices.clear();
         unsafe { CoUninitialize() };
     }
 }
 
-/// Initialize BLE monitoring for the configured Nuphy BD_ADDR.
+fn resolve_device_from_id(id: &HSTRING) -> std::result::Result<BluetoothLEDevice, BleError> {
+    let op = BluetoothLEDevice::FromIdAsync(id)
+        .map_err(|e| winrt_failure("BluetoothLEDevice::FromIdAsync", e))?;
+    op.get()
+        .map_err(|e| winrt_failure("BluetoothLEDevice::FromIdAsync completion", e))
+}
+
+fn resolve_device_from_address(bd_addr: u64) -> std::result::Result<BluetoothLEDevice, BleError> {
+    let op = BluetoothLEDevice::FromBluetoothAddressAsync(bd_addr)
+        .map_err(|e| winrt_failure("BluetoothLEDevice::FromBluetoothAddressAsync", e))?;
+    op.get()
+        .map_err(|e| winrt_failure("BluetoothLEDevice::FromBluetoothAddressAsync completion", e))
+}
+
+fn remember_first_error(slot: &mut Option<BleError>, error: BleError) {
+    if slot.is_none() {
+        *slot = Some(error);
+    }
+}
+
+fn add_unique_device(
+    devices: &mut Vec<BluetoothLEDevice>,
+    seen_addresses: &mut HashSet<u64>,
+    device: BluetoothLEDevice,
+) -> std::result::Result<bool, BleError> {
+    let address = device
+        .BluetoothAddress()
+        .map_err(|e| winrt_failure("BluetoothLEDevice::BluetoothAddress", e))?;
+    if address == 0 {
+        return Err(BleError::NotPaired);
+    }
+    if !seen_addresses.insert(address) {
+        return Ok(false);
+    }
+    devices.push(device);
+    Ok(true)
+}
+
+fn discover_devices(
+    configured_bd_addr: Option<u64>,
+) -> std::result::Result<Vec<BluetoothLEDevice>, BleError> {
+    let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)
+        .map_err(|e| winrt_failure("BluetoothLEDevice::GetDeviceSelectorFromPairingState", e))?;
+    let find_op = DeviceInformation::FindAllAsyncAqsFilter(&selector)
+        .map_err(|e| winrt_failure("DeviceInformation::FindAllAsyncAqsFilter", e))?;
+    let paired_devices = find_op
+        .get()
+        .map_err(|e| winrt_failure("DeviceInformation::FindAllAsyncAqsFilter completion", e))?;
+
+    let mut devices = Vec::new();
+    let mut seen_addresses = HashSet::new();
+    let mut first_error = None;
+    let count = paired_devices
+        .Size()
+        .map_err(|e| winrt_failure("DeviceInformationCollection::Size", e))?;
+
+    for index in 0..count {
+        let device_info = paired_devices
+            .GetAt(index)
+            .map_err(|e| winrt_failure("DeviceInformationCollection::GetAt", e))?;
+        let name = match device_info.Name() {
+            Ok(name) => name.to_string_lossy(),
+            Err(e) => {
+                warn!(
+                    "BLE: paired device name read failed (HRESULT {:#x}); skipping device",
+                    e.code().0
+                );
+                continue;
+            }
+        };
+        if !is_supported_nuphy_name(&name) {
+            continue;
+        }
+
+        let id = match device_info.Id() {
+            Ok(id) => id,
+            Err(e) => {
+                let error = winrt_failure("DeviceInformation::Id", e);
+                warn!("BLE: failed to read ID for {name}: {error}");
+                remember_first_error(&mut first_error, error);
+                continue;
+            }
+        };
+        let device = match resolve_device_from_id(&id) {
+            Ok(device) => device,
+            Err(error) => {
+                warn!("BLE: failed to resolve paired {name}: {error}");
+                remember_first_error(&mut first_error, error);
+                continue;
+            }
+        };
+        match add_unique_device(&mut devices, &mut seen_addresses, device) {
+            Ok(true) => info!("BLE: discovered paired {name}"),
+            Ok(false) => info!("BLE: ignored duplicate paired {name}"),
+            Err(error) => {
+                warn!("BLE: failed to validate paired {name}: {error}");
+                remember_first_error(&mut first_error, error);
+            }
+        }
+    }
+
+    if let Some(bd_addr) = configured_bd_addr {
+        if seen_addresses.contains(&bd_addr) {
+            info!("BLE: optional configured device already discovered by name");
+        } else {
+            info!("BLE: resolving optional configured device fallback");
+            match resolve_device_from_address(bd_addr) {
+                Ok(device) => match add_unique_device(&mut devices, &mut seen_addresses, device) {
+                    Ok(true) => info!("BLE: added optional configured device fallback"),
+                    Ok(false) => {}
+                    Err(error) => {
+                        warn!("BLE: optional configured device is invalid: {error}");
+                        remember_first_error(&mut first_error, error);
+                    }
+                },
+                Err(error) => {
+                    warn!(
+                        "BLE: optional configured device could not be resolved; continuing with name-discovered devices: {error}"
+                    );
+                    remember_first_error(&mut first_error, error);
+                }
+            }
+        }
+    }
+
+    if devices.is_empty() {
+        return Err(first_error.unwrap_or(BleError::NotPaired));
+    }
+
+    Ok(devices)
+}
+
+fn subscribe_device(
+    device: BluetoothLEDevice,
+    hwnd: HWND,
+) -> std::result::Result<MonitoredDevice, BleError> {
+    let name = device
+        .Name()
+        .ok()
+        .map(|h| h.to_string_lossy())
+        .unwrap_or_else(|| "(configured device)".to_string());
+    let initial_status = match device.ConnectionStatus() {
+        Ok(status) => status,
+        Err(e) => {
+            warn!(
+                "BLE: {name} initial ConnectionStatus() failed (HRESULT {:#x}); treating as disconnected",
+                e.code().0
+            );
+            BluetoothConnectionStatus::Disconnected
+        }
+    };
+    info!(
+        "BLE: monitoring name={:?}, initial_status={:?}",
+        name,
+        status_str(initial_status)
+    );
+
+    let hwnd_raw = hwnd.0 as isize;
+    let event_name = name.clone();
+    let token = device
+        .ConnectionStatusChanged(&TypedEventHandler::new(
+            move |dev: &Option<BluetoothLEDevice>, _args: &Option<IInspectable>| {
+                if let Some(device) = dev.as_ref() {
+                    match device.ConnectionStatus() {
+                        Ok(status) => info!(
+                            "BLE: {} ConnectionStatusChanged => {}",
+                            event_name,
+                            status_str(status)
+                        ),
+                        Err(e) => warn!(
+                            "BLE: {} ConnectionStatusChanged read failed (HRESULT {:#x})",
+                            event_name,
+                            e.code().0
+                        ),
+                    }
+
+                    let hwnd = HWND(hwnd_raw as *mut _);
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_BLE_CONNECTION_CHANGED, None, None);
+                    }
+                } else {
+                    warn!(
+                        "BLE: {} ConnectionStatusChanged fired with null sender",
+                        event_name
+                    );
+                }
+                Ok(())
+            },
+        ))
+        .map_err(|e| winrt_failure("BluetoothLEDevice::ConnectionStatusChanged", e))?;
+
+    info!("BLE: subscribed to {name} ConnectionStatusChanged");
+    Ok(MonitoredDevice {
+        device,
+        token,
+        name,
+    })
+}
+
+/// Initialize BLE monitoring for every paired Air75 V3 Bluetooth mode.
 ///
-/// Returns a `BleHandle` that stays subscribed to `ConnectionStatusChanged` until dropped.
+/// Returns a `BleHandle` that stays subscribed to every resolved mode until dropped.
 /// On every connection state transition, posts `WM_BLE_CONNECTION_CHANGED` to `hwnd`.
 ///
 /// ## Errors
 ///
-/// - `BleError::NotConfigured` if `SWITCHBOARD_NUPHY_BD_ADDR` is unset or unparseable.
-///   Caller should log loudly and treat `is_connected()` as always-false for the session.
-/// - `BleError::NotPaired` if `FromBluetoothAddressAsync` returns null (device never paired).
-///   Same fail-open posture as `NotConfigured`.
+/// - `BleError::NotPaired` if no paired exact-name mode or configured fallback resolves.
 /// - `BleError::WinRTFailure` on any other WinRT call failure (COM init, async wait, subscribe).
 ///
 /// ## Threading
 ///
 /// This function initializes COM (`CoInitializeEx`) on the calling thread with `COINIT_APARTMENTTHREADED`.
 /// If `CoInitializeEx` itself fails there is nothing to balance, so the function returns immediately.
-/// If init succeeds but a later step (resolve, subscribe, NotPaired check) fails, the function
+/// If init succeeds but a later step (discover, resolve, or subscribe) fails, the function
 /// calls `CoUninitialize` before returning the error. On success COM stays initialized for the
 /// lifetime of the returned `BleHandle` (the handle's Drop uninitializes it), because the device
 /// and event subscription require COM on this thread to remain live.
 pub fn start(hwnd: HWND) -> std::result::Result<BleHandle, BleError> {
-    // Resolve BD_ADDR from env / .env file BEFORE touching COM, so a missing config
-    // doesn't leak an Initialize without a balancing Uninitialize.
-    let bd_addr = match load_bd_addr() {
-        Some(addr) => addr,
-        None => return Err(BleError::NotConfigured),
-    };
+    let configured_bd_addr = load_bd_addr();
 
     // Initialize COM for WinRT (STA). Paired with CoUninitialize on every error-return
     // path below, and with BleHandle::drop on success.
@@ -182,82 +392,39 @@ pub fn start(hwnd: HWND) -> std::result::Result<BleHandle, BleError> {
         }
     }
 
-    info!("BLE: resolving BluetoothLEDevice for configured BD_ADDR...");
-
-    // Resolve the device via FromBluetoothAddressAsync (blocking wait)
-    let op = match BluetoothLEDevice::FromBluetoothAddressAsync(bd_addr) {
-        Ok(op) => op,
-        Err(e) => {
+    info!("BLE: discovering paired Air75 V3 Bluetooth modes");
+    let devices = match discover_devices(configured_bd_addr) {
+        Ok(devices) => devices,
+        Err(error) => {
             unsafe { CoUninitialize() };
-            return Err(e.into());
-        }
-    };
-    let device = match op.get() {
-        Ok(d) => d,
-        Err(e) => {
-            unsafe { CoUninitialize() };
-            return Err(e.into());
+            return Err(error);
         }
     };
 
-    // Check if device is valid by checking BluetoothAddress (null device returns 0).
-    // This is a best-effort heuristic: `FromBluetoothAddressAsync` resolving to a
-    // device whose BluetoothAddress is 0 is the observed signature of "never paired".
-    if device.BluetoothAddress().unwrap_or(0) == 0 {
-        error!("BLE: FromBluetoothAddressAsync returned null device (never paired)");
-        unsafe { CoUninitialize() };
-        return Err(BleError::NotPaired);
+    let discovered_count = devices.len();
+    let mut monitored = Vec::with_capacity(discovered_count);
+    let mut first_error = None;
+    for device in devices {
+        match subscribe_device(device, hwnd) {
+            Ok(device) => monitored.push(device),
+            Err(error) => {
+                warn!("BLE: failed to subscribe discovered device: {error}");
+                remember_first_error(&mut first_error, error);
+            }
+        }
     }
 
-    // Log initial state
-    let name = device
-        .Name()
-        .ok()
-        .map(|h| h.to_string_lossy())
-        .unwrap_or_else(|| "(no name)".to_string());
-    let initial_status = device
-        .ConnectionStatus()
-        .ok()
-        .unwrap_or(BluetoothConnectionStatus::Disconnected);
+    if monitored.is_empty() {
+        unsafe { CoUninitialize() };
+        return Err(first_error.unwrap_or(BleError::NotPaired));
+    }
+
     info!(
-        "BLE: device resolved: name={:?}, initial_status={:?}",
-        name,
-        status_str(initial_status)
+        "BLE: monitoring {} of {} discovered Air75 V3 device(s)",
+        monitored.len(),
+        discovered_count
     );
-
-    // Subscribe to ConnectionStatusChanged
-    // HWND is *mut c_void and not Send, so we convert to isize for safe capture
-    let hwnd_raw = hwnd.0 as isize;
-    let token = match device.ConnectionStatusChanged(&TypedEventHandler::new(
-        move |dev: &Option<BluetoothLEDevice>, _args: &Option<IInspectable>| {
-            if let Some(d) = dev.as_ref() {
-                let status = d
-                    .ConnectionStatus()
-                    .unwrap_or(BluetoothConnectionStatus::Disconnected);
-                info!("BLE: ConnectionStatusChanged => {}", status_str(status));
-
-                // Post WM_BLE_CONNECTION_CHANGED to message loop
-                // Reconstruct HWND from the captured isize
-                let hwnd = HWND(hwnd_raw as *mut _);
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_BLE_CONNECTION_CHANGED, None, None);
-                }
-            } else {
-                warn!("BLE: ConnectionStatusChanged fired with null sender");
-            }
-            Ok(())
-        },
-    )) {
-        Ok(t) => t,
-        Err(e) => {
-            unsafe { CoUninitialize() };
-            return Err(e.into());
-        }
-    };
-
-    info!("BLE: subscribed to ConnectionStatusChanged");
-
-    Ok(BleHandle { device, token })
+    Ok(BleHandle { devices: monitored })
 }
 
 /// Helper to stringify BluetoothConnectionStatus for logging (Spike 1.6 pattern).
@@ -269,11 +436,11 @@ fn status_str(s: BluetoothConnectionStatus) -> &'static str {
     }
 }
 
-/// Resolve the target BD_ADDR from environment, falling back to a `.env` file
-/// next to the exe and then to the current working directory.
+/// Resolve the optional fallback BD_ADDR from environment, then from a `.env`
+/// file next to the exe or in the current working directory.
 ///
-/// Returns `None` if no source supplies a parseable value. This is the caller's
-/// signal to surface `BleError::NotConfigured`.
+/// Returns `None` if no source supplies a parseable value. Automatic exact-name
+/// discovery remains active without this fallback.
 fn load_bd_addr() -> Option<u64> {
     // 1) Process env (highest precedence)
     if let Ok(val) = std::env::var(BD_ADDR_ENV) {
@@ -281,8 +448,8 @@ fn load_bd_addr() -> Option<u64> {
             return Some(addr);
         }
         warn!(
-            "BLE: {} is set but value '{}' could not be parsed as a Bluetooth MAC",
-            BD_ADDR_ENV, val
+            "BLE: {} is set but could not be parsed as a Bluetooth MAC",
+            BD_ADDR_ENV
         );
     }
 
@@ -359,6 +526,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_supported_nuphy_names_include_all_three_modes() {
+        for name in ["Air75 V3-1", "Air75 V3-2", "Air75 V3-3"] {
+            assert!(
+                is_supported_nuphy_name(name),
+                "{name} should be discovered automatically"
+            );
+        }
+    }
+
+    #[test]
+    fn test_supported_nuphy_name_rejects_near_matches() {
+        for name in [
+            "Air75 V3",
+            "Air75 V3-0",
+            "Air75 V3-4",
+            "Air75 V3-3 extra",
+            "Other Air75 V3-1",
+            "air75 v3-1",
+        ] {
+            assert!(
+                !is_supported_nuphy_name(name),
+                "{name} must not trigger keyboard disable"
+            );
+        }
+    }
+
+    #[test]
     fn test_ble_error_display_not_paired() {
         let s = format!("{}", BleError::NotPaired);
         // Must NOT leak any literal MAC into runtime output.
@@ -368,23 +562,8 @@ mod tests {
             s
         );
         assert!(
-            s.contains("not paired"),
+            s.contains("paired"),
             "NotPaired display should indicate pairing issue: {}",
-            s
-        );
-    }
-
-    #[test]
-    fn test_ble_error_display_not_configured() {
-        let s = format!("{}", BleError::NotConfigured);
-        assert!(
-            s.contains(BD_ADDR_ENV),
-            "NotConfigured display should name the env var: {}",
-            s
-        );
-        assert!(
-            s.contains(".env"),
-            "NotConfigured display should mention the .env fallback: {}",
             s
         );
     }
@@ -426,7 +605,6 @@ mod tests {
     fn test_ble_error_implements_std_error() {
         fn assert_error<E: std::error::Error>(_: &E) {}
         assert_error(&BleError::NotPaired);
-        assert_error(&BleError::NotConfigured);
         assert_error(&BleError::WinRTFailure { api: "x", hr: 0 });
     }
 

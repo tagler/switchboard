@@ -77,9 +77,8 @@ cp "$exe_path" "$release_dir/"
 cp "$root/README.md" "$release_dir/"
 cp "$root/ARCHITECTURE.md" "$release_dir/"
 
-# Copy .env.example so users know how to configure SWITCHBOARD_NUPHY_BD_ADDR.
-# Required: without it, the app launches but BLE never subscribes (silent
-# regression where Nuphy connection state is never tracked).
+# Copy optional Bluetooth address fallback instructions for renamed devices.
+# Keep the file in release artifacts so the documented fallback is available.
 if [[ ! -f "$root/.env.example" ]]; then
     echo "Error: .env.example not found at repo root: $root/.env.example. Cannot package release."
     exit 1

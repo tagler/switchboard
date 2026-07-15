@@ -33,7 +33,7 @@ This script:
 - Reads and echoes the exe size.
 - Compares the Cargo.toml version (0.1.0) to your `-Version` parameter — fails if mismatch.
 - Stages a release directory: `dist\switchboard-v0.1.0-aarch64-pc-windows-msvc\`
-- Copies the exe, README.md, ARCHITECTURE.md, `.env.example` (required — users must rename to `.env` and fill in their Nuphy MAC, otherwise BLE never subscribes), and LICENSE.
+- Copies the exe, README.md, ARCHITECTURE.md, `.env.example` (optional Bluetooth address fallback instructions), and LICENSE.
 - Creates a zip: `dist\switchboard-v0.1.0-aarch64-pc-windows-msvc.zip`
 - Computes SHA256 of the zip and writes to `dist\switchboard-v0.1.0-aarch64-pc-windows-msvc.zip.sha256` in standard format (`<hash>  <filename>`).
 - Echoes the final manifest (file, size, sha256).
@@ -119,15 +119,15 @@ See the Behaviors and Threading model sections of ARCHITECTURE.md for the fail-s
 
 - **Unsigned:** SmartScreen may warn on first download. Click "More info" → "Run anyway" or right-click file → Properties → Unblock.
 - **Manual launch only out of the box:** Use the **Auto-start SwitchBoard at login** tray item to enable per-user autostart, or **Lockout protection (recommended)** for a SYSTEM-level boot recovery task.
-- **Hardware-specific:** Hardcoded for Surface Laptop 7 + Nuphy Air75 V3. Target Bluetooth MAC is loaded at runtime from `SWITCHBOARD_NUPHY_BD_ADDR` (env var or `.env` file) — see `.env.example`.
+- **Hardware-specific:** Hardcoded for Surface Laptop 7 + Nuphy Air75 V3. Paired modes named `Air75 V3-1`, `Air75 V3-2`, or `Air75 V3-3` are discovered automatically. `SWITCHBOARD_NUPHY_BD_ADDR` is an optional fallback for a renamed device.
 - **Pre-OS scenarios:** BitLocker recovery, UEFI, WinRE require USB keyboard (OS-level limitation, not app-specific).
 
 ## Installation
 
 1. Extract the zip — you should see `switchboard.exe`, `README.md`, `ARCHITECTURE.md`, `LICENSE`, and `.env.example`.
-2. **Rename `.env.example` to `.env`** and replace the placeholder MAC with your Nuphy's actual Bluetooth address (Settings → Bluetooth & devices → your Nuphy → Properties → Bluetooth address). Without this step the app launches but never tracks Nuphy connection state.
-3. Run `switchboard.exe`. UAC prompt → click "Yes".
-4. Tray icon appears.
+2. Run `switchboard.exe`. UAC prompt → click "Yes".
+3. Tray icon appears. No `.env` is needed for the standard `Air75 V3-1`, `Air75 V3-2`, or `Air75 V3-3` names.
+4. Only for a renamed device, follow `.env.example` to configure the optional Bluetooth address fallback.
 
 See README.md for full details.
 

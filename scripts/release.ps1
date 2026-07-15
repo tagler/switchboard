@@ -65,11 +65,8 @@ Copy-Item -Path $exePath -Destination $releaseDir
 Copy-Item -Path (Join-Path $root "README.md") -Destination $releaseDir
 Copy-Item -Path (Join-Path $root "ARCHITECTURE.md") -Destination $releaseDir
 
-# Copy .env.example so users know how to configure SWITCHBOARD_NUPHY_BD_ADDR
-# (without it, BLE never subscribes — see README "Configure your keyboard's
-# Bluetooth address"). Required, not optional: a missing .env.example would
-# silently reproduce the regression where the app launches but never tracks
-# Nuphy connection state.
+# Copy optional Bluetooth address fallback instructions for renamed devices.
+# Keep the file in release artifacts so the documented fallback is available.
 $envExamplePath = Join-Path $root ".env.example"
 if (-not (Test-Path $envExamplePath)) {
     Write-Error ".env.example not found at repo root: $envExamplePath. Cannot package release."

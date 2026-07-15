@@ -60,21 +60,23 @@ Tray app that disables the Surface Laptop 7 internal keyboard when the Nuphy Air
 2. Run `switchboard.exe`. UAC prompt → **click "Yes"**.
 3. Tray icon appears (keyboard symbol, lower-right). **Done.**
 
-### Configure your keyboard's Bluetooth address
+### Bluetooth mode discovery
 
-SwitchBoard targets one specific Bluetooth keyboard by its MAC address, supplied at runtime. Without this, the BLE monitor stays disabled and the internal keyboard is left enabled (fail-open).
+No Bluetooth address configuration is required. At startup, SwitchBoard automatically discovers and monitors every paired BLE device whose Windows name is exactly:
 
-1. Find your keyboard's MAC: **Settings → Bluetooth & devices → [your Nuphy] → Properties → Bluetooth address**.
-2. Set it via **either** option:
-   - **`.env` file** next to `switchboard.exe` (or in the working directory). Copy `.env.example` to `.env` and fill in:
-     ```
-     SWITCHBOARD_NUPHY_BD_ADDR=AA:BB:CC:DD:EE:FF
-     ```
-   - **Environment variable** `SWITCHBOARD_NUPHY_BD_ADDR` (takes precedence over the `.env` file).
+- `Air75 V3-1`
+- `Air75 V3-2`
+- `Air75 V3-3`
 
-Accepted formats (case-insensitive): `0xAABBCCDDEEFF`, `AABBCCDDEEFF`, `AA:BB:CC:DD:EE:FF`, `AA-BB-CC-DD-EE-FF`.
+All paired slots are monitored at once, so switching the keyboard among modes 1, 2, and 3 does not require changing SwitchBoard configuration. If you pair or re-pair a slot while SwitchBoard is already running, quit and relaunch the app so it can discover the new Windows Bluetooth identity.
 
-> **Why runtime config?** A Bluetooth MAC is owner-specific PII. Keeping it out of the source tree (and out of any shipped binary) means the same build works for every owner and nothing identifying ever ends up in version control. `.env` is gitignored.
+#### Optional Bluetooth address fallback
+
+The existing `SWITCHBOARD_NUPHY_BD_ADDR` setting remains available for a device that has been renamed in Windows. Set it through an environment variable or a `.env` file next to `switchboard.exe`. A stale fallback address cannot prevent exact-name devices from being monitored.
+
+Accepted formats are `0xAABBCCDDEEFF`, `AABBCCDDEEFF`, `AA:BB:CC:DD:EE:FF`, and `AA-BB-CC-DD-EE-FF`. The environment variable takes precedence over `.env` next to the executable, which takes precedence over `.env` in the working directory.
+
+> **Privacy:** A Bluetooth MAC is owner-specific PII. Keep real addresses only in a gitignored `.env` or environment variable. Never add one to source, documentation, or logs.
 
 To uninstall cleanly: first uncheck **Auto-start SwitchBoard at login** and **Lockout protection (recommended)** in the tray menu (both leave behind a Task Scheduler entry — `switchboard-logon` and `switchboard-boot-recover` respectively), then delete the exe. If you never enabled either, you can just delete the exe.
 
@@ -201,8 +203,9 @@ Even if the app never launches, the boot task ensures you can always type at the
 
 1. Ensure Nuphy is on and within Bluetooth range.
 2. In Windows Settings → Bluetooth, toggle Nuphy off, then back on (re-pair).
-3. Restart the app. The app keeps the internal keyboard enabled during the entire session until Nuphy successfully connects; it does not cache pairing state from a prior boot.
-4. If still not disabled: check `%LOCALAPPDATA%\switchboard\switchboard.log` for "Nuphy not connected" or SetupAPI errors.
+3. Confirm Windows shows the paired device as exactly `Air75 V3-1`, `Air75 V3-2`, or `Air75 V3-3`.
+4. Restart the app after any pair or re-pair operation. SwitchBoard discovers all paired modes at startup.
+5. If still not disabled: check `%LOCALAPPDATA%\switchboard\switchboard.log` for BLE discovery or SetupAPI errors.
 
 ### "Verify mismatch: keyboard disable failed, Active toggled off"
 

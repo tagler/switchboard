@@ -600,19 +600,13 @@ fn main() {
             info!("BLE: subscribed successfully");
             Some(h)
         }
-        Err(ble::BleError::NotConfigured) => {
+        Err(ble::BleError::NotPaired) => {
             error!(
-                "BLE: BD_ADDR not configured (set {} env var or add to .env) — internal keyboard will stay enabled this session.",
-                ble::BD_ADDR_ENV
+                "BLE: no paired Air75 V3 Bluetooth mode found - internal keyboard will stay enabled this session."
             );
             notify_user(
-                "Nuphy BD_ADDR not configured — internal keyboard will stay enabled. See README.",
+                "No paired Air75 V3-1, Air75 V3-2, or Air75 V3-3 device found - internal keyboard will stay enabled.",
             );
-            None
-        }
-        Err(ble::BleError::NotPaired) => {
-            error!("BLE: Nuphy not paired — internal keyboard will stay enabled this session.");
-            notify_user("Nuphy not paired — internal keyboard will stay enabled this session.");
             None
         }
         Err(e) => {

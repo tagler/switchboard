@@ -56,7 +56,9 @@ Acquire single-instance mutex `Local\switchboard-singleton-v1` (`WAIT_ABANDONED`
 
 ### 2. BLE connection change
 
-`BluetoothLEDevice.ConnectionStatusChanged` event (target Nuphy MAC, runtime-loaded from `SWITCHBOARD_NUPHY_BD_ADDR`) → `PostMessage(WM_APP+1)` → message loop calls `apply_policy()`.
+At startup, `ble::start()` uses `BluetoothLEDevice::GetDeviceSelectorFromPairingState(true)` and `DeviceInformation::FindAllAsyncAqsFilter` to enumerate paired BLE devices. It accepts only the exact names `Air75 V3-1`, `Air75 V3-2`, and `Air75 V3-3`, resolves every match with `BluetoothLEDevice::FromIdAsync`, and subscribes to each device's `ConnectionStatusChanged` event. `SWITCHBOARD_NUPHY_BD_ADDR` remains an optional additive fallback for renamed devices; a stale fallback cannot block exact-name matches. Pairing or re-pairing after startup requires relaunching SwitchBoard so the new Windows identity is enumerated.
+
+Any monitored mode reporting `Connected` makes `nuphy_connected()` true. Each connection event posts `WM_APP+1`, and the message loop performs a fresh read across all monitored modes before calling `apply_policy()`. Near-match names are ignored, and discovery, resolution, or status-read uncertainty fails open to ENABLE.
 
 ### 3. Power/session transitions
 
@@ -76,7 +78,7 @@ Set `desired_active=false` → publish shutdown-prepared state, cancel queued di
 
 ### 5. 20 s sanity timer
 
-If no disable inhibit is active AND session active → `apply_policy()`. `resume_pending` clears only after explicit unlock, display-on, or user-present resume has occurred, and the current input desktop is confirmed to be the normal `Default` desktop. There is no timeout-based auto-clear, because a missed or delayed lock event must fail open rather than re-disable the internal keyboard at the login screen. Probe worker liveness: if `worker_handle.is_finished() == true` → set `worker_dead=true`, route future ENABLEs inline. Cost: one `ConnectionStatus` read + `WTSQuerySessionInformation` every 20 s when active; when `resume_pending` is set after a positive display/user-present signal, also one `OpenInputDesktop`/`GetUserObjectInformationW(UOI_NAME)` check. A clean tick that finds the keyboard already disabled is not a modifier-cleanup transition, so it must not inject Alt/Ctrl/Win key-up events while the user is typing. If a prior disable verified Disabled after a failed or unknown PnP re-evaluation, the next successful already-disabled re-evaluation releases modifiers once because that retry may be when the HID stack actually detaches.
+If no disable inhibit is active AND session active → `apply_policy()`. `resume_pending` clears only after explicit unlock, display-on, or user-present resume has occurred, and the current input desktop is confirmed to be the normal `Default` desktop. There is no timeout-based auto-clear, because a missed or delayed lock event must fail open rather than re-disable the internal keyboard at the login screen. Probe worker liveness: if `worker_handle.is_finished() == true` → set `worker_dead=true`, route future ENABLEs inline. Cost: up to three `ConnectionStatus` reads + `WTSQuerySessionInformation` every 20 s when active; when `resume_pending` is set after a positive display/user-present signal, also one `OpenInputDesktop`/`GetUserObjectInformationW(UOI_NAME)` check. A clean tick that finds the keyboard already disabled is not a modifier-cleanup transition, so it must not inject Alt/Ctrl/Win key-up events while the user is typing. If a prior disable verified Disabled after a failed or unknown PnP re-evaluation, the next successful already-disabled re-evaluation releases modifiers once because that retry may be when the HID stack actually detaches.
 
 ---
 
@@ -268,7 +270,7 @@ Build from host via `.\scripts\build.ps1` (Windows) or `./scripts/build.sh` (Lin
 | `src/device.rs` | 3-clause predicate, registry CONFIGFLAG_DISABLED toggle + PnP re-evaluation, ENABLE/DISABLE/verify, diagnostics |
 | `src/autostart.rs` | Per-user autostart via Task Scheduler logon task (`switchboard-logon`, `RunLevel=HighestAvailable`). Pre-elevates the token at logon so the tray comes up silently despite `requireAdministrator`. |
 | `src/boot_task.rs` | Task Scheduler 2.0 COM module — system-level boot recovery task `switchboard-boot-recover` (admin required) |
-| `src/ble.rs` | `BluetoothLEDevice` subscription, `is_connected()` fresh-read helper, `.env` BD_ADDR loader |
+| `src/ble.rs` | Exact-name discovery of all paired Air75 V3 modes, per-device `BluetoothLEDevice` subscriptions, fresh aggregate connection reads, optional `.env` BD_ADDR fallback |
 | `src/theme.rs` | Light/dark taskbar theme detection (`SystemUsesLightTheme` registry value + `WM_SETTINGCHANGE`) for tray-icon swap |
 | `build.rs` | Manifest embedding via `embed-resource` crate |
 | `manifest/switchboard.exe.manifest` | `requireAdministrator` declaration |
